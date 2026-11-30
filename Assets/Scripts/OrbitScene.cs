@@ -62,6 +62,15 @@ namespace IssView
         readonly List<Tile> _pending = new List<Tile>();
         readonly List<long> _remove = new List<long>();
         int _stamp, _downloading, _ready, _failed;
+        readonly Elevation _dem = new Elevation();
+        int _finest = 8;
+
+        /// <summary>The imagery tiles get their relief from height tiles 4 zooms coarser: 16 x 16 heights per tile.</summary>
+        const int DemShift = 4, DemGrid = 16, DemMinZoom = 5;
+        /// <summary>You cannot fly lower than this above the real ground.</summary>
+        public const double GroundClearanceKm = 0.25;
+        /// <summary>Height of the ground below you above sea level (km), as far as height data is loaded.</summary>
+        public double GroundHeightKm { get; private set; }
         float _selectT = 99f;
 
         Transform _root, _earth, _stars, _sun, _moon;
@@ -349,6 +358,8 @@ namespace IssView
             Material baseMat = new Material(_earthShader);
             baseMat.color = new Color(0.05f, 0.13f, 0.26f);
             baseMat.renderQueue = 1100;
+            // "Zoom 0": behind every tile, also the coarsest ones (their flat patches sag a little below this sphere).
+            baseMat.SetFloat("_Zoom", 0f);
             MeshObject(_earth, "Base", SphereMesh(R, 192, 96, false), baseMat);
             Material atmoMat = new Material(atmoShader);
             atmoMat.renderQueue = 1200;
@@ -515,6 +526,13 @@ namespace IssView
                 rLen = Math.Max(6371.0 + MinAltitudeKm, Math.Min(6371.0 + MaxAltitudeKm, rLen + AltitudeOffsetKm));
                 r = up * rLen;
             }
+            // Real ground: stay above it (this lifts you over a mountain you fly into and lets you down behind it).
+            GroundHeightKm = _dem.HeightKm(up);
+            if (rLen < 6371.0 + GroundHeightKm + GroundClearanceKm)
+            {
+                rLen = 6371.0 + GroundHeightKm + GroundClearanceKm;
+                r = up * rLen;
+            }
             _up = up;
             _heightKm = rLen - 6371.0;
             double lat, lon, alt;
@@ -545,6 +563,7 @@ namespace IssView
             Shader.SetGlobalVector("_IssSunDir", new Vector4(sunW.x, sunW.y, sunW.z, 0f));
             Shader.SetGlobalVector("_IssEarthCentre", _earth.position);
             Shader.SetGlobalFloat("_IssAlwaysDay", AlwaysDay ? 1f : 0f);
+            Shader.SetGlobalFloat("_IssFinestZoom", _finest);
             // In the Earth's shadow: on the far side from the Sun and inside the shadow cylinder.
             double along = V3d.Dot(r, sunE);
             InSunlight = along > 0 || (r - sunE * along).Length > 6371.0;
@@ -605,6 +624,7 @@ namespace IssView
             int finest = Mathf.Clamp(8 - Mathf.RoundToInt((float)Math.Log(Math.Max(0.5, _heightKm) / 420.0, 2.0)), BaseZoom + 2, FinestZoom);
             // While flying fast only coarse tiles are requested, finer ones could not arrive in time anyway.
             if (Math.Abs(WarpRate) > 15.0) finest = Math.Min(finest, 5);
+            _finest = finest;
             double horizonKm = 6371.0 * Math.Acos(6371.0 / (6371.0 + Math.Max(0.5, _heightKm)));
             for (int z = BaseZoom; z <= FinestZoom; z++)
             {
@@ -686,14 +706,37 @@ namespace IssView
             return TileUrl + t.z + "/" + t.y + "/" + t.x;
         }
 
-        /// <summary>(address, file path) of the wanted tiles that are not on disk yet; the editor capture downloads them itself.</summary>
+        /// <summary>
+        /// (address, file path) of the wanted imagery and height tiles that are not on disk yet; the editor capture
+        /// downloads them itself.
+        /// </summary>
         public List<KeyValuePair<string, string>> MissingTiles()
         {
             List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+            HashSet<string> seen = new HashSet<string>();
             for (int i = 0; i < _pending.Count; i++)
-                if (!File.Exists(TilePath(_pending[i])))
-                    list.Add(new KeyValuePair<string, string>(TileAddress(_pending[i]), TilePath(_pending[i])));
+            {
+                Tile t = _pending[i];
+                if (!File.Exists(TilePath(t)))
+                    list.Add(new KeyValuePair<string, string>(TileAddress(t), TilePath(t)));
+                if (t.z < DemMinZoom) continue;
+                int ze = t.z - DemShift, xe = t.x >> DemShift, ye = t.y >> DemShift;
+                string dp = Elevation.FilePath(ze, xe, ye);
+                if (seen.Add(dp) && !File.Exists(dp))
+                    list.Add(new KeyValuePair<string, string>(Elevation.Address(ze, xe, ye), dp));
+            }
             return list;
+        }
+
+        /// <summary>
+        /// The heights for a tile: 2 = ready (km is set, or null for a level that is drawn flat), 3 = not available
+        /// (draw flat), 0 = still on its way.
+        /// </summary>
+        int DemFor(Tile t, out float[] km)
+        {
+            km = null;
+            if (t.z < DemMinZoom) return 2;
+            return _dem.Request(t.z - DemShift, t.x >> DemShift, t.y >> DemShift, out km);
         }
 
         /// <summary>Shown tiles per zoom and how far the nearest one is from the point below you (for the capture log).</summary>
@@ -717,6 +760,7 @@ namespace IssView
 
         void PumpTiles()
         {
+            _dem.Pump();
             // 1) Finished downloads (decode at most 2 images per frame).
             int budget = 2;
             foreach (KeyValuePair<long, Tile> kv in _tiles)
@@ -738,8 +782,18 @@ namespace IssView
                         File.WriteAllBytes(path, data);
                     }
                     catch (Exception) { }
-                    Show(t, data);
-                    budget--;
+                    float[] km;
+                    if (DemFor(t, out km) != 0)
+                    {
+                        Show(t, data, km);
+                        budget--;
+                    }
+                    else
+                    {
+                        // The heights are not there yet: wait in the queue; the image is read back from disk then.
+                        t.state = 0;
+                        _pending.Add(t);
+                    }
                 }
                 else Fail(t);
             }
@@ -765,12 +819,14 @@ namespace IssView
                 if (File.Exists(path))
                 {
                     if (budget <= 0) continue;
+                    float[] km;
+                    if (DemFor(t, out km) == 0) continue;           // wait for the heights
                     _pending.RemoveAt(i--);
                     byte[] data = null;
                     try { data = File.ReadAllBytes(path); } catch (Exception) { }
                     if (data != null && data.Length > 200)
                     {
-                        Show(t, data);
+                        Show(t, data, km);
                         budget--;
                     }
                     else
@@ -799,7 +855,7 @@ namespace IssView
             _failed++;
         }
 
-        void Show(Tile t, byte[] jpg)
+        void Show(Tile t, byte[] jpg, float[] km)
         {
             Texture2D tex = new Texture2D(2, 2, TextureFormat.RGB24, true);
             if (!tex.LoadImage(jpg, true))
@@ -812,42 +868,75 @@ namespace IssView
             tex.filterMode = FilterMode.Trilinear;
             tex.anisoLevel = 4;
             t.tex = tex;
-            t.mesh = TileMesh(t);
+            t.mesh = TileMesh(t, km);
             t.mat = new Material(_earthShader);
             t.mat.mainTexture = tex;
+            t.mat.SetFloat("_Zoom", t.z);
             t.mat.renderQueue = 1100 + t.z;           // finer zoom is drawn later, on top
             t.go = MeshObject(_earth, "Tile " + t.z + "/" + t.x + "/" + t.y, t.mesh, t.mat);
             t.state = 2;
             _ready++;
         }
 
-        /// <summary>A curved patch of the globe covering one Web Mercator tile.</summary>
-        static Mesh TileMesh(Tile t)
+        /// <summary>
+        /// A curved patch of the globe covering one Web Mercator tile. With heights (km: one height tile, see
+        /// Elevation) the patch gets the real relief, and a skirt hanging down from its edges that closes the small
+        /// gaps towards neighbours built from other height data.
+        /// </summary>
+        static Mesh TileMesh(Tile t, float[] km)
         {
-            int g = t.z <= 5 ? 16 : 8;
+            bool relief = km != null;
+            int g = relief ? DemGrid : (t.z <= 5 ? 16 : 8);
             int n = 1 << t.z;
-            Vector3[] v = new Vector3[(g + 1) * (g + 1)];
+            int row = g + 1, grid = row * row;
+            // Where this tile's 16 x 16 heights start inside the height tile.
+            int ox = (t.x & ((1 << DemShift) - 1)) * DemGrid, oy = (t.y & ((1 << DemShift) - 1)) * DemGrid;
+            Vector3[] v = new Vector3[grid + (relief ? 4 * row : 0)];
             Vector2[] uv = new Vector2[v.Length];
+            float[] h = new float[grid];
             for (int j = 0; j <= g; j++)
             {
                 double lat = TileLat((t.y + (double)j / g) / n);
                 for (int i = 0; i <= g; i++)
                 {
                     double lon = (t.x + (double)i / g) / n * 360.0 - 180.0;
-                    v[j * (g + 1) + i] = Astro.DirFromLatLon(lat, lon).ToUnity() * R;
-                    uv[j * (g + 1) + i] = new Vector2((float)i / g, 1f - (float)j / g);
+                    int k = j * row + i;
+                    if (relief) h[k] = km[Math.Min(Elevation.Size - 1, oy + j) * Elevation.Size + Math.Min(Elevation.Size - 1, ox + i)];
+                    v[k] = Astro.DirFromLatLon(lat, lon).ToUnity() * (R + h[k]);
+                    uv[k] = new Vector2((float)i / g, 1f - (float)j / g);
                 }
             }
-            int[] tri = new int[g * g * 6];
-            int k = 0;
+            int[] tri = new int[g * g * 6 + (relief ? 4 * g * 12 : 0)];
+            int q = 0;
             for (int j = 0; j < g; j++)
                 for (int i = 0; i < g; i++)
                 {
-                    int a = j * (g + 1) + i, b = a + 1, c = a + g + 1, d = c + 1;
-                    tri[k++] = a; tri[k++] = b; tri[k++] = c;
-                    tri[k++] = b; tri[k++] = d; tri[k++] = c;
+                    int a = j * row + i, b = a + 1, c = a + row, d = c + 1;
+                    tri[q++] = a; tri[q++] = b; tri[q++] = c;
+                    tri[q++] = b; tri[q++] = d; tri[q++] = c;
                 }
+            // The surface triangles all turn the same way; make them face outward. (Done on the surface only.)
             FaceOutward(v, tri, true);
+            if (relief)
+            {
+                // Skirt: a copy of each edge, lowered, joined to the edge by a wall that is visible from both sides.
+                float drop = Mathf.Max(0.05f, (float)(40075.0 / n * 0.04));
+                for (int e = 0; e < 4; e++)
+                    for (int s = 0; s <= g; s++)
+                    {
+                        int src = e == 0 ? s : e == 1 ? g * row + s : e == 2 ? s * row : s * row + g;
+                        int dst = grid + e * row + s;
+                        v[dst] = v[src].normalized * (R + h[src] - drop);
+                        uv[dst] = uv[src];
+                        if (s == g) continue;
+                        int src2 = e == 0 ? s + 1 : e == 1 ? g * row + s + 1 : e == 2 ? (s + 1) * row : (s + 1) * row + g;
+                        int dst2 = dst + 1;
+                        tri[q++] = src; tri[q++] = src2; tri[q++] = dst;
+                        tri[q++] = src2; tri[q++] = dst2; tri[q++] = dst;
+                        tri[q++] = src; tri[q++] = dst; tri[q++] = src2;
+                        tri[q++] = src2; tri[q++] = dst; tri[q++] = dst2;
+                    }
+            }
             Mesh m = new Mesh();
             m.vertices = v;
             m.uv = uv;

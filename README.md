@@ -14,6 +14,7 @@ the Moon and the stars in their real directions.
 | Station position | A current TLE is downloaded (CelesTrak, with wheretheiss.at as a fallback; cached for 3 hours) and propagated (Kepler orbit plus the secular J2 drift). Checked against a live ISS position service: about 10 km off, which the station covers in 1.3 seconds. |
 | Earth | Esri World Imagery tiles on a sphere, level of detail by ground distance: zoom 8 below you, 7 / 6 / 5 towards the horizon, zoom 3 for the whole globe. Tiles are downloaded as you move, cached on disk and released behind you. |
 | Atmosphere | A thin bright line on the horizon fading through blue into black, computed per pixel from the height at which the view ray passes the Earth; a pale haze over the ground towards the limb; a faint green airglow band on the night side. |
+| Relief | The ground has its real height: every imagery tile is built from the open AWS "Terrain Tiles" elevation data (16 x 16 heights per tile, taken 4 zoom levels coarser, cached on disk). Mountains and valleys are in true scale, with no exaggeration. You cannot fly lower than 250 m above the real ground. The sea is drawn at sea level. |
 | Sky names | The 45 best known stars and 11 galaxies, clusters and nebulae (Andromeda, the Magellanic Clouds, the Pleiades, the Orion Nebula, the centre of the Milky Way ...) are labelled on the sky. Hidden where the Earth covers them. |
 | Place names | Cities, seas and landmarks are labelled on the globe as you pass over them (a hand-written list of about 250 places, with more detail over Türkiye). More names appear the lower you fly. |
 | Day and night | By default the whole Earth is lit. With real lighting the terminator follows the real direction of the Sun. |
@@ -71,6 +72,7 @@ To check the scene without a headset: **ISS View > Capture preview images** (`Lo
 |---|---|
 | `Assets/Scripts/Viewer.cs` | Camera rig, head tracking, free-flight controls, telemetry panels |
 | `Assets/Scripts/OrbitScene.cs` | Station position, Earth tiles, Sun, Moon, stars |
+| `Assets/Scripts/Elevation.cs` | Ground heights: download, cache and lookup of the AWS terrain tiles |
 | `Assets/Scripts/Places.cs` | Place names and their labels |
 | `Assets/Scripts/SkyLabels.cs` | Names of bright stars, galaxies, clusters and nebulae on the sky |
 | `Assets/Scripts/Astro.cs` | Julian date, sidereal time, Sun and Moon formulas, TLE parsing and propagation |
@@ -91,5 +93,6 @@ To check the scene without a headset: **ISS View > Capture preview images** (`Lo
 ## Image credits
 
 - Earth: Esri World Imagery (downloaded at run time, not part of the repository).
+- Ground heights: Terrain Tiles on AWS Open Data (Mapzen / Tilezen terrarium tiles; SRTM, GMTED, ETOPO1 and other public sources), downloaded at run time.
 - Sky: NASA/Goddard Space Flight Center Scientific Visualization Studio, Deep Star Maps 2020 (svs.gsfc.nasa.gov/4851).
 - Moon: NASA's Scientific Visualization Studio, CGI Moon Kit (svs.gsfc.nasa.gov/4720), LRO camera colour map.

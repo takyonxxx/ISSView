@@ -1,7 +1,12 @@
 // Earth tiles: satellite imagery, the day / night terminator and a blue atmospheric haze towards the limb.
-// Does not write or test depth: tiles are drawn in order of level of detail (coarse first) and back faces are culled,
-// so nothing beyond the horizon is drawn. Sun direction, Earth centre and the always-day switch come from script:
-// _IssSunDir, _IssEarthCentre, _IssAlwaysDay.
+// The tiles have real relief, so they are sorted with the depth buffer (only they use it; everything else in the scene
+// is ordered by render queue). The depth written is logarithmic in the distance, which stays precise from 50 m to
+// hundreds of thousands of km, whatever the camera's clip planes are. Several levels of detail lie on top of each
+// other with slightly different heights; a coarser level is written a little further away than it is (more, the
+// coarser it is compared with the finest level in use), so the finest tile present always wins. A coarse level never
+// has to hide a finer one: the finer levels are the ones closer to you.
+// Sun direction, Earth centre, the always-day switch and the finest zoom come from script: _IssSunDir,
+// _IssEarthCentre, _IssAlwaysDay, _IssFinestZoom.
 // Supports single-pass instanced stereo (Quest).
 Shader "IssView/Earth"
 {
@@ -9,14 +14,15 @@ Shader "IssView/Earth"
     {
         _MainTex ("Texture", 2D) = "white" {}
         _Color ("Colour", Color) = (1, 1, 1, 1)
+        _Zoom ("Tile zoom", Float) = 3
     }
     SubShader
     {
         Tags { "Queue" = "Background+100" "RenderType" = "Opaque" }
         Pass
         {
-            ZWrite Off
-            ZTest Always
+            ZWrite On
+            ZTest LEqual
             Cull Back
 
             CGPROGRAM
@@ -31,12 +37,15 @@ Shader "IssView/Earth"
             float4 _IssSunDir;
             float4 _IssEarthCentre;
             float _IssAlwaysDay;        // 1 = the whole globe is lit (no night side), 0 = real day / night
+            float _IssFinestZoom;
+            float _Zoom;
 
             struct v2f
             {
                 float4 pos : SV_POSITION;
                 float2 uv : TEXCOORD0;
                 float3 wpos : TEXCOORD1;
+                float dist : TEXCOORD2;     // distance along the view axis (km)
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -48,11 +57,19 @@ Shader "IssView/Earth"
                 o.pos = UnityObjectToClipPos(i.vertex);
                 o.uv = TRANSFORM_TEX(i.texcoord, _MainTex);
                 o.wpos = mul(unity_ObjectToWorld, i.vertex).xyz;
+                o.dist = o.pos.w;
                 return o;
             }
 
-            fixed4 frag(v2f i) : SV_Target
+            fixed4 frag(v2f i, out float depth : SV_Depth) : SV_Target
             {
+                float push = min(60.0, 0.008 * exp2(max(0.0, _IssFinestZoom - _Zoom)));
+                float d01 = saturate(log2(max(i.dist, 1e-4) * (1.0 + push) * 1000.0 + 1.0) / 33.3);    // 2^33.3 m = 1e7 km
+                #if defined(UNITY_REVERSED_Z)
+                depth = 1.0 - d01;
+                #else
+                depth = d01;
+                #endif
                 float3 n = normalize(i.wpos - _IssEarthCentre.xyz);
                 float3 v = normalize(_WorldSpaceCameraPos - i.wpos);
                 float ndl = dot(n, _IssSunDir.xyz);
