@@ -1,0 +1,18 @@
+* text=auto
+
+# Source and Unity text assets: always LF in the repository
+*.cs        text eol=lf diff=csharp
+*.shader    text eol=lf
+*.cginc     text eol=lf
+*.md        text eol=lf
+*.json      text eol=lf
+*.meta      text eol=lf
+*.unity     text eol=lf
+*.asset     text eol=lf
+*.mat       text eol=lf
+*.prefab    text eol=lf
+
+# Binary
+*.jpg binary
+*.png binary
+*.apk binary

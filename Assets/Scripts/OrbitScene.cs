@@ -1,0 +1,879 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+using UnityEngine.Networking;
+
+namespace IssView
+{
+    /// <summary>
+    /// The space scene. The viewer sits where the International Space Station is right now and travels along its orbit
+    /// at its speed. Viewer frame: +Y is the zenith (away from the Earth), +Z is the direction of the ground track, the
+    /// Earth is below.
+    ///  - Scale: 1 unit = 1 km (Earth radius 6371 units, surface about 420 units below). Angular sizes and speeds are
+    ///    the real ones.
+    ///  - Station position: computed from a current TLE downloaded from CelesTrak (Astro.SatEci). If the download
+    ///    fails the cached TLE is used; with no TLE at all a SAMPLE orbit is used (IsRealPosition is then false).
+    ///  - Earth: Esri World Imagery tiles, level of detail by ground distance (zoom 8 below the station, 7 / 6 / 5
+    ///    towards the horizon, zoom 3 for the whole globe). Tiles are downloaded as the station moves, cached on disk
+    ///    and released when they fall behind.
+    ///  - Sun, Moon and stars are in their real directions for the current time. The Moon is drawn 3 times larger than
+    ///    real so that its phase is visible in the headset (its direction is real).
+    /// </summary>
+    public class OrbitScene
+    {
+        public const float R = 6371f;
+        const float SkyDist = 4600f;
+        const float MoonScale = 3f;
+        // Orbit data sources, tried in order. CelesTrak is the primary one; it answers 403 for a while to clients that
+        // ask for the same data too often, so the result is cached and a second source is used as a fallback.
+        public static readonly string[] TleUrls =
+        {
+            "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=TLE",
+            "https://api.wheretheiss.at/v1/satellites/25544/tles?format=text",
+        };
+        static readonly string[] TleNames = { "CelesTrak", "wheretheiss.at" };
+        /// <summary>A cached TLE younger than this is used as it is, nothing is downloaded.</summary>
+        public const double TleFreshHours = 3.0;
+        const string TileUrl = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/";
+
+        // Levels of detail. Zoom 3 always covers the whole globe. Every finer zoom z is used within a ground radius of
+        // 350 km x 2^(8 - z) around the point below you (zoom 8 within 350 km, 7 within 700 km, ...), which keeps the
+        // number of tiles per level about the same. Which zooms are active depends on your height: the finest one is
+        // zoom 8 at the station's height and one zoom finer every time the height halves (up to zoom 15 near the
+        // ground); levels that would only cover ground beyond the horizon are left out.
+        const int BaseZoom = 3, FinestZoom = 15;
+        static float ZoomRadiusKm(int z) { return 350f * Mathf.Pow(2f, 8 - z); }
+
+        class Tile
+        {
+            public int z, x, y, stamp;
+            public GameObject go;
+            public Mesh mesh;
+            public Material mat;
+            public Texture2D tex;
+            public UnityWebRequest req;
+            public int state;               // 0 waiting, 1 downloading, 2 shown, 3 failed
+            public V3d centre;
+            public float halfDiagKm, retryAt;
+        }
+
+        readonly Dictionary<long, Tile> _tiles = new Dictionary<long, Tile>();
+        readonly List<Tile> _pending = new List<Tile>();
+        readonly List<long> _remove = new List<long>();
+        int _stamp, _downloading, _ready, _failed;
+        float _selectT = 99f;
+
+        Transform _root, _earth, _stars, _sun, _moon;
+        Shader _earthShader;
+        Material _starMat;
+
+        Tle _tle;
+        UnityWebRequest _tleReq;
+        float _tleNext;
+        int _tleSource;
+        double _fakeEpoch;
+        V3d _up = new V3d(1, 0, 0);
+        double _heightKm = 420.0;
+        readonly bool[] _zoomActive = new bool[FinestZoom + 1];
+
+        /// <summary>
+        /// Test only: seconds added to the clock used for all calculations. Always zero while playing; the editor
+        /// capture uses it to show a daytime pass over a known place.
+        /// </summary>
+        public static double DebugTimeOffsetSeconds;
+
+        // ---- Free flight (all zero = you are exactly where the station is, in real time)
+        /// <summary>Seconds added to the clock: moves you forwards / backwards along the orbit (and moves the Sun, Moon and stars with it).</summary>
+        public double TimeOffsetSeconds;
+        /// <summary>Distance flown ahead of the orbit position, along the direction of travel (km on the ground).</summary>
+        public double AlongTrackKm;
+        /// <summary>Sideways distance from the orbit, to the right of the direction of travel (km on the ground).</summary>
+        public double CrossTrackKm;
+        /// <summary>Height added to the station's altitude (km).</summary>
+        public double AltitudeOffsetKm;
+        /// <summary>How fast you are flying compared with the station (1 = its speed); only used to skip fine tiles while moving fast.</summary>
+        public double WarpRate;
+
+        /// <summary>Lowest and highest height above the (spherical) ground you can fly at.</summary>
+        public const double MinAltitudeKm = 1.0, MaxAltitudeKm = 100000.0;
+
+        /// <summary>
+        /// High up the Earth is no longer "the ground below" but a globe: from 1 500 km the whole scene is tilted so
+        /// that the Earth swings from below you to in front of you (78 degrees from 20 000 km up). This is that tilt.
+        /// </summary>
+        public Quaternion ViewTilt { get; private set; } = Quaternion.identity;
+        public double ViewTiltDeg { get; private set; }
+        Quaternion _q = Quaternion.identity;
+        double _gmst;
+
+        /// <summary>World direction of a point of the sky (right ascension and declination in degrees).</summary>
+        public Vector3 SkyDirection(double raDeg, double decDeg)
+        {
+            double a = raDeg * Astro.Deg, d = decDeg * Astro.Deg;
+            V3d eci = new V3d(Math.Cos(d) * Math.Cos(a), Math.Cos(d) * Math.Sin(a), Math.Sin(d));
+            return (_q * Astro.EciToEcef(eci, _gmst).ToUnity()).normalized;
+        }
+
+        /// <summary>
+        /// True (the default): the whole Earth is lit, there is no night side, so there is always something to see.
+        /// False: real day / night for the shown time. The Sun, the Moon and InSunlight are always the real ones.
+        /// </summary>
+        public bool AlwaysDay = true;
+
+        /// <summary>The time the scene is shown for (real time plus the free-flight offset).</summary>
+        public DateTime SimulatedUtc { get; private set; }
+        public double OrbitPeriodMinutes { get; private set; }
+        /// <summary>Age of the orbit data in days (real time minus the TLE epoch).</summary>
+        public double TleAgeDays { get; private set; }
+
+        // ---- Last computed state (read-only for callers)
+        /// <summary>True when the position comes from a real TLE; false while the sample orbit is in use.</summary>
+        public bool IsRealPosition { get; private set; }
+        public string TleSource { get; private set; }
+        public double LatitudeDeg { get; private set; }
+        public double LongitudeDeg { get; private set; }
+        public double AltitudeKm { get; private set; }
+        public double OrbitalSpeedKmS { get; private set; }
+        public double GroundSpeedKmS { get; private set; }
+        public double HeadingDeg { get; private set; }
+        public bool InSunlight { get; private set; }
+        /// <summary>Directions of the Sun and the Moon in the viewer frame (world space).</summary>
+        public Vector3 SunDirection { get; private set; }
+        public Vector3 MoonDirection { get; private set; }
+        public int TilesShown { get { return _ready; } }
+        public int TilesPending { get { return _pending.Count + _downloading; } }
+        public Tle CurrentTle { get { return _tle; } }
+        /// <summary>The Earth object: its transform maps Earth-fixed positions (in km, Unity axes) to the scene.</summary>
+        public Transform EarthTransform { get { return _earth; } }
+        /// <summary>Direction of the point below you (Earth-fixed axes).</summary>
+        public V3d GroundDirection { get { return _up; } }
+        /// <summary>Your height above the (spherical) ground in km.</summary>
+        public double HeightKm { get { return _heightKm; } }
+
+        static string CacheDir { get { return Path.Combine(Application.persistentDataPath, "esri"); } }
+        public static string TlePath { get { return Path.Combine(Application.persistentDataPath, "iss.tle"); } }
+
+        // ------------------------------------------------------------------ construction
+
+        /// <summary>
+        /// A sphere for a longitude / latitude (equirectangular) map whose centre column is longitude 0. Local +Z
+        /// points at longitude 0 on the equator, +Y at the north pole; longitude grows towards -X. The scene's axes
+        /// are mirrored with respect to the real ones (Y and Z are swapped), and with this layout a map that has
+        /// east on the right looks right from outside (the Moon), and one that has east on the left looks right from
+        /// inside (the sky; pass eastLeft).
+        /// </summary>
+        static Mesh MapSphere(float radius, int lon, int lat, bool inward, bool eastLeft)
+        {
+            Vector3[] v = new Vector3[(lon + 1) * (lat + 1)];
+            Vector3[] n = new Vector3[v.Length];
+            Vector2[] uv = new Vector2[v.Length];
+            for (int j = 0; j <= lat; j++)
+            {
+                float ph = Mathf.PI * (0.5f - (float)j / lat);
+                for (int i = 0; i <= lon; i++)
+                {
+                    float la = 2f * Mathf.PI * ((float)i / lon - 0.5f);
+                    Vector3 d = new Vector3(-Mathf.Cos(ph) * Mathf.Sin(la), Mathf.Sin(ph), Mathf.Cos(ph) * Mathf.Cos(la));
+                    int k = j * (lon + 1) + i;
+                    v[k] = d * radius;
+                    n[k] = inward ? -d : d;
+                    float u = (float)i / lon;
+                    uv[k] = new Vector2(eastLeft ? 1f - u : u, 1f - (float)j / lat);
+                }
+            }
+            int[] t = new int[lon * lat * 6];
+            int q = 0;
+            for (int j = 0; j < lat; j++)
+                for (int i = 0; i < lon; i++)
+                {
+                    int a = j * (lon + 1) + i, b = a + 1, c = a + lon + 1, d = c + 1;
+                    t[q++] = a; t[q++] = b; t[q++] = c;
+                    t[q++] = b; t[q++] = d; t[q++] = c;
+                }
+            // The first triangles touch the pole and are degenerate; FaceOutward skips those.
+            FaceOutward(v, t, !inward);
+            Mesh m = new Mesh();
+            m.vertices = v;
+            m.normals = n;
+            m.uv = uv;
+            m.triangles = t;
+            m.bounds = new Bounds(Vector3.zero, Vector3.one * radius * 2.1f);
+            return m;
+        }
+
+        static Mesh SphereMesh(float radius, int lon, int lat, bool inward)
+        {
+            Vector3[] v = new Vector3[(lon + 1) * (lat + 1)];
+            Vector3[] n = new Vector3[v.Length];
+            for (int j = 0; j <= lat; j++)
+            {
+                float th = Mathf.PI * j / lat;
+                for (int i = 0; i <= lon; i++)
+                {
+                    float ph = 2f * Mathf.PI * i / lon;
+                    Vector3 d = new Vector3(Mathf.Sin(th) * Mathf.Cos(ph), Mathf.Cos(th), Mathf.Sin(th) * Mathf.Sin(ph));
+                    v[j * (lon + 1) + i] = d * radius;
+                    n[j * (lon + 1) + i] = inward ? -d : d;
+                }
+            }
+            int[] t = new int[lon * lat * 6];
+            int k = 0;
+            for (int j = 0; j < lat; j++)
+                for (int i = 0; i < lon; i++)
+                {
+                    int a = j * (lon + 1) + i, b = a + 1, c = a + lon + 1, d = c + 1;
+                    t[k++] = a; t[k++] = b; t[k++] = c;
+                    t[k++] = b; t[k++] = d; t[k++] = c;
+                }
+            FaceOutward(v, t, !inward);
+            Mesh m = new Mesh();
+            m.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+            m.vertices = v;
+            m.normals = n;
+            m.triangles = t;
+            m.bounds = new Bounds(Vector3.zero, Vector3.one * radius * 2.1f);
+            return m;
+        }
+
+        /// <summary>
+        /// Flips the winding of all triangles if needed so that front faces point outward (or inward). In Unity the
+        /// front-face normal is along cross(b - a, c - a).
+        /// </summary>
+        static void FaceOutward(Vector3[] v, int[] t, bool outward)
+        {
+            for (int i = 0; i + 2 < t.Length; i += 3)
+            {
+                Vector3 a = v[t[i]], b = v[t[i + 1]], c = v[t[i + 2]];
+                Vector3 nrm = Vector3.Cross(b - a, c - a);
+                if (nrm.sqrMagnitude < 1e-12f) continue;
+                bool isOut = Vector3.Dot(nrm, a + b + c) > 0f;
+                if (isOut != outward)
+                    for (int j = 0; j + 2 < t.Length; j += 3)
+                    {
+                        int tmp = t[j + 1];
+                        t[j + 1] = t[j + 2];
+                        t[j + 2] = tmp;
+                    }
+                return;
+            }
+        }
+
+        static Mesh QuadMesh()
+        {
+            Mesh m = new Mesh();
+            m.vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f), new Vector3(0.5f, 0.5f, 0f) };
+            m.uv = new[] { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 1f), new Vector2(1f, 1f) };
+            m.triangles = new[] { 0, 2, 1, 2, 3, 1 };
+            m.RecalculateBounds();
+            return m;
+        }
+
+        static GameObject MeshObject(Transform parent, string name, Mesh mesh, Material mat)
+        {
+            GameObject go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            MeshRenderer r = go.AddComponent<MeshRenderer>();
+            r.sharedMaterial = mat;
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            r.receiveShadows = false;
+            return go;
+        }
+
+        /// <summary>Sun texture: a hard bright disc (7.5 % of the half size) with a soft halo around it.</summary>
+        static Texture2D GlowTexture()
+        {
+            const int n = 128;
+            Texture2D t = new Texture2D(n, n, TextureFormat.RGBA32, true);
+            Color32[] px = new Color32[n * n];
+            float c = (n - 1) * 0.5f;
+            for (int y = 0; y < n; y++)
+                for (int x = 0; x < n; x++)
+                {
+                    float d = Mathf.Sqrt((x - c) * (x - c) + (y - c) * (y - c)) / c;        // 0 centre, 1 edge
+                    float core = Mathf.Clamp01((0.075f - d) / 0.012f);
+                    float halo = Mathf.Pow(Mathf.Clamp01(1f - d), 4f) * 0.55f + Mathf.Pow(Mathf.Clamp01(1f - d * 3.2f), 2f) * 0.45f;
+                    float a = Mathf.Clamp01(core + halo);
+                    px[y * n + x] = new Color(1f, Mathf.Lerp(0.90f, 1f, core), Mathf.Lerp(0.72f, 0.96f, core), a);
+                }
+            t.SetPixels32(px);
+            t.wrapMode = TextureWrapMode.Clamp;
+            t.Apply(true);
+            return t;
+        }
+
+        public void Build(Transform parent)
+        {
+            _root = new GameObject("OrbitScene").transform;
+            _root.SetParent(parent, false);
+            _earthShader = Resources.Load<Shader>("IssView/Earth");
+            Shader starShader = Resources.Load<Shader>("IssView/Stars");
+            Shader bodyShader = Resources.Load<Shader>("IssView/Body");
+            Shader atmoShader = Resources.Load<Shader>("IssView/Atmosphere");
+            Shader glowShader = Resources.Load<Shader>("IssView/Glow");
+
+            // Draw order is fixed by render queue, nothing here uses the depth buffer:
+            // stars 1000, Sun 1010, Moon 1020, Earth base 1100, tiles 1100 + zoom, atmosphere 1200.
+
+            // Sky: a sphere around the camera, tied to the inertial (sky) axes, with a real all-sky image.
+            _starMat = new Material(starShader);
+            _starMat.renderQueue = 1000;
+            Texture2D sky = Resources.Load<Texture2D>("IssView/StarMap");
+            if (sky != null) _starMat.mainTexture = sky;
+            else Debug.LogWarning("ISS View: the sky map (Resources/IssView/StarMap) is missing; the sky stays black.");
+            _stars = MeshObject(_root, "Stars", MapSphere(SkyDist + 600f, 96, 48, true, true), _starMat).transform;
+
+            // Sun: a camera-facing bright disc with a halo. The disc has the real angular radius (0.266°).
+            Material sunMat = new Material(glowShader);
+            sunMat.mainTexture = GlowTexture();
+            sunMat.renderQueue = 1010;
+            _sun = MeshObject(_root, "Sun", QuadMesh(), sunMat).transform;
+            float sunHalf = SkyDist * Mathf.Tan(0.266f * Mathf.Deg2Rad) / 0.075f;
+            _sun.localScale = new Vector3(sunHalf * 2f, sunHalf * 2f, 1f);
+
+            // Moon
+            Material moonMat = new Material(bodyShader);
+            moonMat.renderQueue = 1020;
+            float moonR = SkyDist * Mathf.Tan(0.2725f * Mathf.Deg2Rad) * MoonScale;
+            Texture2D moonMap = Resources.Load<Texture2D>("IssView/MoonMap");
+            if (moonMap != null) moonMat.mainTexture = moonMap;
+            else moonMat.color = new Color(0.5f, 0.5f, 0.48f);
+            _moon = MeshObject(_root, "Moon", MapSphere(moonR, 96, 48, false, false), moonMat).transform;
+
+            // Earth: base sphere (ocean colour until the tiles arrive) + tiles + atmosphere shell.
+            _earth = new GameObject("Earth").transform;
+            _earth.SetParent(_root, false);
+            Material baseMat = new Material(_earthShader);
+            baseMat.color = new Color(0.05f, 0.13f, 0.26f);
+            baseMat.renderQueue = 1100;
+            MeshObject(_earth, "Base", SphereMesh(R, 192, 96, false), baseMat);
+            Material atmoMat = new Material(atmoShader);
+            atmoMat.renderQueue = 1200;
+            // The shell only has to enclose the glow (it is computed per pixel from the height of the view ray).
+            MeshObject(_earth, "Atmosphere", SphereMesh(R + 170f, 192, 96, false), atmoMat);
+
+            TleSource = "no orbit data yet";
+            try
+            {
+                if (File.Exists(TlePath) && SetTle(File.ReadAllLines(TlePath), "cached TLE"))
+                {
+                    // A fresh cache is good enough: do not ask the servers again on every launch.
+                    double ageH = (DateTime.UtcNow - File.GetLastWriteTimeUtc(TlePath)).TotalHours;
+                    if (ageH >= 0.0 && ageH < TleFreshHours) _tleNext = (float)((TleFreshHours - ageH) * 3600.0);
+                }
+            }
+            catch (Exception) { }
+            _fakeEpoch = Astro.JulianDate(DateTime.UtcNow);
+        }
+
+        // ------------------------------------------------------------------ orbit data
+
+        /// <summary>Applies TLE text (2 or 3 lines). The editor capture calls this too.</summary>
+        public bool SetTle(string[] lines, string source)
+        {
+            if (lines == null) return false;
+            string l1 = null, l2 = null;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string s = lines[i].TrimEnd();
+                if (s.StartsWith("1 ")) l1 = s;
+                else if (s.StartsWith("2 ")) l2 = s;
+            }
+            Tle t;
+            if (!Tle.TryParse(l1, l2, out t)) return false;
+            _tle = t;
+            IsRealPosition = true;
+            TleSource = source;
+            return true;
+        }
+
+        void PumpTle(float dt)
+        {
+            if (!Application.isPlaying) return;
+            if (_tleReq != null)
+            {
+                if (!_tleReq.isDone) return;
+                bool ok = _tleReq.result == UnityWebRequest.Result.Success;
+                string text = ok ? _tleReq.downloadHandler.text : null;
+                _tleReq.Dispose();
+                _tleReq = null;
+                if (ok && SetTle(text.Split('\n'), TleNames[_tleSource]))
+                {
+                    try { File.WriteAllText(TlePath, text); } catch (Exception) { }
+                    Debug.Log("ISS View: orbit data downloaded from " + TleNames[_tleSource] + ".");
+                    _tleSource = 0;
+                    _tleNext = 6f * 3600f;              // refresh every 6 hours
+                }
+                else if (_tleSource + 1 < TleUrls.Length)
+                {
+                    Debug.LogWarning("ISS View: " + TleNames[_tleSource] + " did not deliver orbit data, trying " + TleNames[_tleSource + 1] + ".");
+                    _tleSource++;
+                    _tleNext = 0f;
+                }
+                else
+                {
+                    if (!IsRealPosition) TleSource = "orbit data could not be downloaded";
+                    Debug.LogWarning("ISS View: orbit data download failed; " + (IsRealPosition ? "using the cached TLE." : "showing a SAMPLE orbit, not the real position."));
+                    _tleSource = 0;
+                    _tleNext = 600f;                    // do not hammer the servers: try again in 10 minutes
+                }
+                return;
+            }
+            _tleNext -= dt;
+            if (_tleNext > 0f) return;
+            _tleReq = UnityWebRequest.Get(TleUrls[_tleSource]);
+            _tleReq.timeout = 20;
+            _tleReq.SendWebRequest();
+        }
+
+        /// <summary>
+        /// Moves the clock to the next time the station passes within maxKm (ground distance) of a place, a little
+        /// before the closest approach so that the place is ahead of you. Searches the next 5 days. Needs a real TLE.
+        /// Returns false (and changes nothing) if there is no orbit data or no such pass.
+        /// </summary>
+        public bool JumpToPassNear(double latDeg, double lonDeg, double maxKm, DateTime utcNow)
+        {
+            Tle t = _tle;
+            if (t == null) return false;
+            V3d place = Astro.DirFromLatLon(latDeg, lonDeg);
+            double jd0 = Astro.JulianDate(utcNow);
+            const double step = 15.0;
+            for (double off = 0; off < 5 * 86400.0; off += step)
+            {
+                double d = PassDistance(t, jd0, off, place);
+                if (d > maxKm) continue;
+                // Walk on to the closest approach of this pass.
+                double best = off, bestD = d;
+                for (double o = off + step; o < off + 1200.0; o += step)
+                {
+                    double dd = PassDistance(t, jd0, o, place);
+                    if (dd > bestD) break;
+                    best = o;
+                    bestD = dd;
+                }
+                TimeOffsetSeconds = Math.Max(0.0, best - 60.0);
+                return true;
+            }
+            return false;
+        }
+
+        static double PassDistance(Tle t, double jd0, double offsetSeconds, V3d place)
+        {
+            double jd = jd0 + offsetSeconds / 86400.0;
+            return Astro.GroundDistanceKm(Astro.EciToEcef(Astro.SatEci(t, jd), Astro.Gmst(jd)), place);
+        }
+
+        // ------------------------------------------------------------------ every frame
+
+        /// <summary>Computes where the station is and places the Earth, Sun, Moon and stars around the viewer.</summary>
+        public void Update(DateTime utc, Vector3 camPos, float dt)
+        {
+            PumpTle(dt);
+            double shift = DebugTimeOffsetSeconds + TimeOffsetSeconds;
+            double jd = Astro.JulianDate(utc) + shift / 86400.0;
+            SimulatedUtc = utc.AddSeconds(shift);
+            Tle tle = _tle;
+            if (tle == null)
+            {
+                // Sample orbit: shaped like the station's (51.64° inclination, 15.5 revolutions per day) but its
+                // position is NOT the real one.
+                tle = new Tle();
+                tle.epochJd = _fakeEpoch;
+                tle.incl = 51.64 * Astro.Deg;
+                tle.raan = 40.0 * Astro.Deg;
+                tle.ecc = 0.0005;
+                tle.argp = 0.0;
+                tle.m0 = 30.0 * Astro.Deg;
+                tle.n = 15.5 * 2.0 * Math.PI / 86400.0;
+            }
+            double gmst = Astro.Gmst(jd);
+            const double step = 1.0 / 86400.0;
+            V3d rEci = Astro.SatEci(tle, jd), rEci2 = Astro.SatEci(tle, jd + step);
+            V3d r = Astro.EciToEcef(rEci, gmst), r2 = Astro.EciToEcef(rEci2, Astro.Gmst(jd + step));
+            V3d vRel = r2 - r;                                   // velocity relative to the ground (km/s)
+            OrbitalSpeedKmS = (rEci2 - rEci).Length;
+            GroundSpeedKmS = vRel.Length;
+            V3d up = r.Normalized;
+            V3d fwd = (vRel - up * V3d.Dot(vRel, up)).Normalized;
+            OrbitPeriodMinutes = 2.0 * Math.PI / tle.n / 60.0;
+            TleAgeDays = Astro.JulianDate(utc) - tle.epochJd;
+            // Free flight: step sideways off the orbit and change height. "Right" of the direction of travel is
+            // cross(forward, up) in the (right-handed) Earth-fixed axes.
+            double rLen = r.Length;
+            if (CrossTrackKm != 0.0 || AlongTrackKm != 0.0 || AltitudeOffsetKm != 0.0)
+            {
+                V3d right = V3d.Cross(fwd, up).Normalized;
+                double a = CrossTrackKm / 6371.0, b = AlongTrackKm / 6371.0;
+                up = (up * Math.Cos(a) + right * Math.Sin(a)).Normalized;
+                fwd = (fwd - up * V3d.Dot(fwd, up)).Normalized;
+                V3d up2 = (up * Math.Cos(b) + fwd * Math.Sin(b)).Normalized;
+                fwd = (fwd * Math.Cos(b) - up * Math.Sin(b)).Normalized;
+                up = up2;
+                rLen = Math.Max(6371.0 + MinAltitudeKm, Math.Min(6371.0 + MaxAltitudeKm, rLen + AltitudeOffsetKm));
+                r = up * rLen;
+            }
+            _up = up;
+            _heightKm = rLen - 6371.0;
+            double lat, lon, alt;
+            Astro.Geodetic(r, out lat, out lon, out alt);
+            LatitudeDeg = lat;
+            LongitudeDeg = lon;
+            AltitudeKm = alt;
+            V3d east = new V3d(-Math.Sin(lon * Astro.Deg), Math.Cos(lon * Astro.Deg), 0);
+            V3d north = V3d.Cross(up, east);
+            double heading = Math.Atan2(V3d.Dot(fwd, east), V3d.Dot(fwd, north)) / Astro.Deg;
+            HeadingDeg = heading < 0 ? heading + 360.0 : heading;
+
+            // Viewer frame: rotation from Earth-fixed axes to world (Unity) axes. High up the frame is tilted so that
+            // the Earth comes in front of you (a rotation about the world X axis that takes "down" towards "ahead").
+            double tk = Math.Log(Math.Max(1.0, _heightKm) / 1500.0) / Math.Log(20000.0 / 1500.0);
+            tk = Math.Max(0.0, Math.Min(1.0, tk));
+            ViewTiltDeg = 78.0 * tk * tk * (3.0 - 2.0 * tk);
+            ViewTilt = Quaternion.Euler(-(float)ViewTiltDeg, 0f, 0f);
+            Quaternion q = ViewTilt * Quaternion.Inverse(Quaternion.LookRotation(fwd.ToUnity(), up.ToUnity()));
+            _q = q;
+            _gmst = gmst;
+            _earth.localRotation = q;
+            _earth.localPosition = -(q * r.ToUnity());
+
+            V3d sunE = Astro.EciToEcef(Astro.SunEci(jd), gmst);
+            Vector3 sunW = (q * sunE.ToUnity()).normalized;
+            SunDirection = sunW;
+            Shader.SetGlobalVector("_IssSunDir", new Vector4(sunW.x, sunW.y, sunW.z, 0f));
+            Shader.SetGlobalVector("_IssEarthCentre", _earth.position);
+            Shader.SetGlobalFloat("_IssAlwaysDay", AlwaysDay ? 1f : 0f);
+            // In the Earth's shadow: on the far side from the Sun and inside the shadow cylinder.
+            double along = V3d.Dot(r, sunE);
+            InSunlight = along > 0 || (r - sunE * along).Length > 6371.0;
+
+            _sun.position = camPos + sunW * SkyDist;
+            _sun.rotation = Quaternion.LookRotation(sunW, Vector3.up);
+
+            V3d moonRel = Astro.EciToEcef(Astro.MoonEci(jd), gmst) - r;       // as seen from the station
+            Vector3 moonW = (q * moonRel.Normalized.ToUnity()).normalized;
+            MoonDirection = moonW;
+            _moon.position = camPos + moonW * (SkyDist + 100f);
+            // The Moon always shows the same face to the Earth; its north pole is close to the pole of the ecliptic
+            // (libration and the 1.5 degree tilt are left out).
+            V3d moonE = Astro.EciToEcef(Astro.MoonEci(jd), gmst);
+            const double ecl = 23.439 * Astro.Deg;
+            V3d moonNorth = Astro.EciToEcef(new V3d(0, -Math.Sin(ecl), Math.Cos(ecl)), gmst);
+            _moon.rotation = Quaternion.LookRotation(q * (moonE * -1.0).Normalized.ToUnity(), q * moonNorth.ToUnity());
+
+            Vector3 sx = q * Astro.EciToEcef(new V3d(1, 0, 0), gmst).ToUnity();
+            Vector3 sz = q * Astro.EciToEcef(new V3d(0, 0, 1), gmst).ToUnity();
+            _stars.position = camPos;
+            _stars.rotation = Quaternion.LookRotation(sx, sz);
+            // Stars are a little dimmer on the day side (glare).
+            // Inside the lower atmosphere the daytime sky hides them.
+            bool daySky = AlwaysDay || InSunlight;
+            float starFade = daySky ? Mathf.Clamp01((float)(_heightKm - 12.0) / 60f) : 1f;
+            _starMat.SetFloat("_Brightness", (InSunlight ? 1.2f : 1.8f) * starFade);
+
+            _selectT += dt;
+            if (_selectT >= 1f)
+            {
+                _selectT = 0f;
+                SelectTiles();
+            }
+            PumpTiles();
+        }
+
+        // ------------------------------------------------------------------ tiles
+
+        static long Key(int z, int x, int y) { return ((long)z << 40) | ((long)x << 20) | (long)y; }
+
+        static double TileLat(double yFrac)
+        {
+            return Math.Atan(Math.Sinh(Math.PI * (1.0 - 2.0 * yFrac))) / Astro.Deg;
+        }
+
+        static double LatToYFrac(double latDeg)
+        {
+            double la = Math.Max(-85.0, Math.Min(85.0, latDeg)) * Astro.Deg;
+            return (1.0 - Math.Log(Math.Tan(la) + 1.0 / Math.Cos(la)) / Math.PI) * 0.5;
+        }
+
+        void SelectTiles()
+        {
+            _stamp++;
+            double lat = Math.Asin(_up.z) / Astro.Deg, lon = Math.Atan2(_up.y, _up.x) / Astro.Deg;
+            int finest = Mathf.Clamp(8 - Mathf.RoundToInt((float)Math.Log(Math.Max(0.5, _heightKm) / 420.0, 2.0)), BaseZoom + 2, FinestZoom);
+            // While flying fast only coarse tiles are requested, finer ones could not arrive in time anyway.
+            if (Math.Abs(WarpRate) > 15.0) finest = Math.Min(finest, 5);
+            double horizonKm = 6371.0 * Math.Acos(6371.0 / (6371.0 + Math.Max(0.5, _heightKm)));
+            for (int z = BaseZoom; z <= FinestZoom; z++)
+            {
+                // A level is needed if it is the base, or fine enough and the next finer level does not already
+                // reach the horizon.
+                bool active = z == BaseZoom || (z >= BaseZoom + 2 && z <= finest && (z == finest || ZoomRadiusKm(z + 1) < horizonKm));
+                _zoomActive[z] = active;
+                if (!active) continue;
+                int n = 1 << z;
+                if (z == BaseZoom)
+                {
+                    for (int y = 0; y < n; y++)
+                        for (int x = 0; x < n; x++) Want(z, x, y);
+                    continue;
+                }
+                float rad = ZoomRadiusKm(z);
+                double span = Math.Min(89.0, rad / 111.19 + 360.0 / n);    // latitude range (degrees) plus one tile
+                int y0 = Mathf.Clamp((int)Math.Floor(LatToYFrac(lat + span) * n), 0, n - 1);
+                int y1 = Mathf.Clamp((int)Math.Floor(LatToYFrac(lat - span) * n), 0, n - 1);
+                double lonSpan = Math.Min(180.0, span / Math.Max(0.12, Math.Cos(Math.Min(85.0, Math.Abs(lat) + span) * Astro.Deg)));
+                int x0 = (int)Math.Floor((lon - lonSpan + 180.0) / 360.0 * n);
+                int x1 = (int)Math.Floor((lon + lonSpan + 180.0) / 360.0 * n);
+                if (x1 - x0 >= n) { x0 = 0; x1 = n - 1; }
+                for (int y = y0; y <= y1; y++)
+                    for (int xi = x0; xi <= x1; xi++)
+                    {
+                        int x = ((xi % n) + n) % n;
+                        double latc = TileLat((y + 0.5) / n), lonc = (x + 0.5) / n * 360.0 - 180.0;
+                        V3d c = Astro.DirFromLatLon(latc, lonc);
+                        float half = (float)(0.75 * 40075.0 * Math.Cos(latc * Astro.Deg) / n);
+                        if (Astro.GroundDistanceKm(_up, c) <= rad + half) Want(z, x, y);
+                    }
+            }
+            // Release tiles that are no longer wanted and are clearly out of range (the margin avoids flicker at the edge).
+            _remove.Clear();
+            foreach (KeyValuePair<long, Tile> kv in _tiles)
+            {
+                Tile t = kv.Value;
+                if (t.stamp == _stamp || t.z == BaseZoom) continue;
+                if (!_zoomActive[t.z]
+                    || Astro.GroundDistanceKm(_up, t.centre) > ZoomRadiusKm(t.z) * 1.2f + t.halfDiagKm) _remove.Add(kv.Key);
+            }
+            for (int i = 0; i < _remove.Count; i++)
+            {
+                Tile t = _tiles[_remove[i]];
+                _tiles.Remove(_remove[i]);
+                _pending.Remove(t);
+                DestroyTile(t);
+            }
+        }
+
+        void Want(int z, int x, int y)
+        {
+            long key = Key(z, x, y);
+            Tile t;
+            if (_tiles.TryGetValue(key, out t))
+            {
+                t.stamp = _stamp;
+                return;
+            }
+            t = new Tile();
+            t.z = z; t.x = x; t.y = y;
+            t.stamp = _stamp;
+            int n = 1 << z;
+            double latc = TileLat((y + 0.5) / n), lonc = (x + 0.5) / n * 360.0 - 180.0;
+            t.centre = Astro.DirFromLatLon(latc, lonc);
+            t.halfDiagKm = (float)(0.75 * 40075.0 * Math.Cos(latc * Astro.Deg) / n);
+            _tiles[key] = t;
+            _pending.Add(t);
+        }
+
+        static string TilePath(Tile t)
+        {
+            return Path.Combine(Path.Combine(Path.Combine(CacheDir, t.z.ToString()), t.y.ToString()), t.x + ".jpg");
+        }
+
+        static string TileAddress(Tile t)
+        {
+            return TileUrl + t.z + "/" + t.y + "/" + t.x;
+        }
+
+        /// <summary>(address, file path) of the wanted tiles that are not on disk yet; the editor capture downloads them itself.</summary>
+        public List<KeyValuePair<string, string>> MissingTiles()
+        {
+            List<KeyValuePair<string, string>> list = new List<KeyValuePair<string, string>>();
+            for (int i = 0; i < _pending.Count; i++)
+                if (!File.Exists(TilePath(_pending[i])))
+                    list.Add(new KeyValuePair<string, string>(TileAddress(_pending[i]), TilePath(_pending[i])));
+            return list;
+        }
+
+        /// <summary>Shown tiles per zoom and how far the nearest one is from the point below you (for the capture log).</summary>
+        public string TileSummary()
+        {
+            int[] count = new int[FinestZoom + 1];
+            double[] near = new double[FinestZoom + 1];
+            for (int z = 0; z <= FinestZoom; z++) near[z] = 1e9;
+            foreach (KeyValuePair<long, Tile> kv in _tiles)
+            {
+                Tile t = kv.Value;
+                if (t.state != 2) continue;
+                count[t.z]++;
+                near[t.z] = Math.Min(near[t.z], Astro.GroundDistanceKm(_up, t.centre));
+            }
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int z = 0; z <= FinestZoom; z++)
+                if (count[z] > 0) sb.Append("z").Append(z).Append(": ").Append(count[z]).Append(" (nearest ").Append(near[z].ToString("F1")).Append(" km)  ");
+            return sb.ToString();
+        }
+
+        void PumpTiles()
+        {
+            // 1) Finished downloads (decode at most 2 images per frame).
+            int budget = 2;
+            foreach (KeyValuePair<long, Tile> kv in _tiles)
+            {
+                if (budget <= 0) break;
+                Tile t = kv.Value;
+                if (t.state != 1 || t.req == null || !t.req.isDone) continue;
+                bool ok = t.req.result == UnityWebRequest.Result.Success;
+                byte[] data = ok ? t.req.downloadHandler.data : null;
+                t.req.Dispose();
+                t.req = null;
+                _downloading--;
+                if (ok && data != null && data.Length > 200)
+                {
+                    try
+                    {
+                        string path = TilePath(t);
+                        Directory.CreateDirectory(Path.GetDirectoryName(path));
+                        File.WriteAllBytes(path, data);
+                    }
+                    catch (Exception) { }
+                    Show(t, data);
+                    budget--;
+                }
+                else Fail(t);
+            }
+            // 2) Failed tiles go back to the queue after a while.
+            if (_failed > 0)
+                foreach (KeyValuePair<long, Tile> kv in _tiles)
+                {
+                    Tile t = kv.Value;
+                    if (t.state == 3 && Time.realtimeSinceStartup > t.retryAt)
+                    {
+                        t.state = 0;
+                        _failed--;
+                        _pending.Add(t);
+                    }
+                }
+            // 3) Waiting tiles, coarse levels first. A tile that is on disk is loaded from there; otherwise it is
+            //    downloaded (at most 6 at a time). A tile that cannot start right now does not block the ones behind it.
+            _pending.Sort((a, b) => a.z.CompareTo(b.z));
+            for (int i = 0; i < _pending.Count; i++)
+            {
+                Tile t = _pending[i];
+                string path = TilePath(t);
+                if (File.Exists(path))
+                {
+                    if (budget <= 0) continue;
+                    _pending.RemoveAt(i--);
+                    byte[] data = null;
+                    try { data = File.ReadAllBytes(path); } catch (Exception) { }
+                    if (data != null && data.Length > 200)
+                    {
+                        Show(t, data);
+                        budget--;
+                    }
+                    else
+                    {
+                        try { File.Delete(path); } catch (Exception) { }
+                        Fail(t);
+                    }
+                }
+                else if (Application.isPlaying && _downloading < 6)
+                {
+                    _pending.RemoveAt(i--);
+                    t.req = UnityWebRequest.Get(TileAddress(t));
+                    t.req.timeout = 25;
+                    t.req.SendWebRequest();
+                    t.state = 1;
+                    _downloading++;
+                }
+                if (budget <= 0 && _downloading >= 6) break;
+            }
+        }
+
+        void Fail(Tile t)
+        {
+            t.state = 3;
+            t.retryAt = Time.realtimeSinceStartup + 20f;
+            _failed++;
+        }
+
+        void Show(Tile t, byte[] jpg)
+        {
+            Texture2D tex = new Texture2D(2, 2, TextureFormat.RGB24, true);
+            if (!tex.LoadImage(jpg, true))
+            {
+                Kill(tex);
+                Fail(t);
+                return;
+            }
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Trilinear;
+            tex.anisoLevel = 4;
+            t.tex = tex;
+            t.mesh = TileMesh(t);
+            t.mat = new Material(_earthShader);
+            t.mat.mainTexture = tex;
+            t.mat.renderQueue = 1100 + t.z;           // finer zoom is drawn later, on top
+            t.go = MeshObject(_earth, "Tile " + t.z + "/" + t.x + "/" + t.y, t.mesh, t.mat);
+            t.state = 2;
+            _ready++;
+        }
+
+        /// <summary>A curved patch of the globe covering one Web Mercator tile.</summary>
+        static Mesh TileMesh(Tile t)
+        {
+            int g = t.z <= 5 ? 16 : 8;
+            int n = 1 << t.z;
+            Vector3[] v = new Vector3[(g + 1) * (g + 1)];
+            Vector2[] uv = new Vector2[v.Length];
+            for (int j = 0; j <= g; j++)
+            {
+                double lat = TileLat((t.y + (double)j / g) / n);
+                for (int i = 0; i <= g; i++)
+                {
+                    double lon = (t.x + (double)i / g) / n * 360.0 - 180.0;
+                    v[j * (g + 1) + i] = Astro.DirFromLatLon(lat, lon).ToUnity() * R;
+                    uv[j * (g + 1) + i] = new Vector2((float)i / g, 1f - (float)j / g);
+                }
+            }
+            int[] tri = new int[g * g * 6];
+            int k = 0;
+            for (int j = 0; j < g; j++)
+                for (int i = 0; i < g; i++)
+                {
+                    int a = j * (g + 1) + i, b = a + 1, c = a + g + 1, d = c + 1;
+                    tri[k++] = a; tri[k++] = b; tri[k++] = c;
+                    tri[k++] = b; tri[k++] = d; tri[k++] = c;
+                }
+            FaceOutward(v, tri, true);
+            Mesh m = new Mesh();
+            m.vertices = v;
+            m.uv = uv;
+            m.triangles = tri;
+            m.RecalculateBounds();
+            return m;
+        }
+
+        static void Kill(UnityEngine.Object o)
+        {
+            if (o == null) return;
+            if (Application.isPlaying) UnityEngine.Object.Destroy(o); else UnityEngine.Object.DestroyImmediate(o);
+        }
+
+        void DestroyTile(Tile t)
+        {
+            if (t.req != null)
+            {
+                t.req.Abort();
+                t.req.Dispose();
+                t.req = null;
+                _downloading--;
+            }
+            if (t.state == 2) _ready--;
+            if (t.state == 3) _failed--;
+            Kill(t.go);
+            Kill(t.mesh);
+            Kill(t.mat);
+            Kill(t.tex);
+        }
+    }
+}

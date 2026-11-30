@@ -1,0 +1,482 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using UnityEngine.XR;
+using CommonUsages = UnityEngine.XR.CommonUsages;
+using InputDevice = UnityEngine.XR.InputDevice;
+
+namespace IssView
+{
+    /// <summary>
+    /// The viewer: you are the space station. The scene file is empty; this component is created at start-up, sets up
+    /// the camera, builds the space scene (OrbitScene) around it and shows two telemetry panels in the upper corners
+    /// of the view.
+    ///
+    /// The app starts on the station's real orbit, at the next time it passes over Türkiye (so there is land to look at
+    /// straight away); the panel shows how far ahead of real time that is. One button takes you to the station's real
+    /// position right now (ISS mode); the sticks let you fly freely:
+    ///  - Right stick: fly over the Earth in the direction you are LOOKING. Forward / back moves along your view
+    ///    direction, left / right slides sideways. Speed grows with the push (cubic) and with your height.
+    ///  - Left stick forward / back: climb / descend, from 100 000 km down to 1 km above the ground. From
+    ///    1 500 km up the view tilts step by step so that the Earth comes in front of you as a globe. Below 150 km the
+    ///    orbital motion slows down with your height and stops at the ground (the clock slows with it), so you can
+    ///    hover; the right stick still moves you.
+    ///  - Left stick left / right: turn by 30°.
+    ///  - A or X button: ISS mode (real position, real time).
+    ///  - B or Y button: lighting. The app starts with the whole Earth lit ("always day"); the button switches to the
+    ///    real day / night for the shown time and back.
+    /// No headset (editor / desktop): W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode,
+    /// N = lighting, hold the right mouse button to look around.
+    /// Forward (+Z) is the direction the station is travelling in; the Earth scrolls towards you from ahead.
+    /// </summary>
+    public class Viewer : MonoBehaviour
+    {
+        const float MaxFlySpeedKmS = 320f;           // ground speed at full stick at the station's height (the ISS does 7.66)
+        const double TurkiyeLat = 39.0, TurkiyeLon = 35.2;
+        const double SlowBelowKm = 150.0;            // below this height the orbital motion fades out
+        // The two panels lie in one flat plane in front of the head (not turned towards the eye), so they look like
+        // upright rectangles. Their centres are 20 degrees to the side and 5 degrees above the centre of the view.
+        const float HudDistance = 1.4f, HudX = 0.51f, HudY = 0.12f;
+        const float HudW = 0.64f, HudLine = 0.0326f, HudText = 0.024f, HudValueX = 0.215f;
+        const int HudRows = 8;
+
+        readonly OrbitScene _scene = new OrbitScene();
+        readonly PlaceLabels _places = new PlaceLabels();
+        Transform _rig, _track;
+        Camera _cam;
+        float _yaw, _pitch = 25f, _hudT = 99f;
+        bool _snapArmed = true, _originSet, _buttonPrev, _lightPrev, _startDone;
+        TextMesh _leftNames, _leftValues, _rightNames, _rightValues;
+        Font _font;
+        readonly StringBuilder _sb = new StringBuilder(256);
+
+        static readonly List<XRDisplaySubsystem> Displays = new List<XRDisplaySubsystem>();
+        static readonly List<XRInputSubsystem> Inputs = new List<XRInputSubsystem>();
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        static void Init()
+        {
+            GameObject go = new GameObject("IssViewer");
+            DontDestroyOnLoad(go);
+            go.AddComponent<Viewer>();
+        }
+
+        public OrbitScene Scene { get { return _scene; } }
+        public Camera Camera { get { return _cam; } }
+
+        /// <summary>True while you are exactly at the station, in real time.</summary>
+        public bool IssMode
+        {
+            get { return _scene.TimeOffsetSeconds == 0.0 && OnOrbit; }
+        }
+
+        /// <summary>True while you are on the station's orbit (possibly at a shifted time), not flying freely.</summary>
+        bool OnOrbit
+        {
+            get { return _scene.AlongTrackKm == 0.0 && _scene.CrossTrackKm == 0.0 && _scene.AltitudeOffsetKm == 0.0; }
+        }
+
+        void Awake()
+        {
+            if (Application.isPlaying) Build();
+        }
+
+        void OnEnable() { Application.onBeforeRender += BeforeRender; }
+        void OnDisable() { Application.onBeforeRender -= BeforeRender; }
+
+        /// <summary>Creates the camera rig, the space scene and the telemetry panels. The editor capture calls this outside play mode.</summary>
+        public void Build()
+        {
+            if (_rig != null) return;
+            _rig = new GameObject("Rig").transform;
+            _rig.SetParent(transform, false);
+            _track = new GameObject("TrackingSpace").transform;
+            _track.SetParent(_rig, false);
+
+            // Use the scene's main camera if there is one, otherwise create it.
+            Camera cam = Camera.main;
+            if (cam == null)
+            {
+                GameObject cg = new GameObject("Main Camera");
+                cg.tag = "MainCamera";
+                cam = cg.AddComponent<Camera>();
+            }
+            _cam = cam;
+            _cam.transform.SetParent(_track, false);
+            _cam.transform.localPosition = Vector3.zero;
+            _cam.transform.localRotation = Quaternion.Euler(_pitch, 0f, 0f);
+            _cam.clearFlags = CameraClearFlags.SolidColor;
+            _cam.backgroundColor = Color.black;
+            _cam.nearClipPlane = 0.05f;
+            // 1 unit = 1 km. From the greatest height the far side of the Earth's disc is about 107 000 units away.
+            // (Nothing here uses the depth buffer, so the huge range costs nothing.)
+            _cam.farClipPlane = 300000f;
+            // The display must not dim or switch off while you are only looking around.
+            Screen.sleepTimeout = SleepTimeout.NeverSleep;
+
+            _scene.Build(transform);
+            _places.Build(transform);
+            BuildHud();
+        }
+
+        /// <summary>
+        /// Start-up: once real orbit data is there, move the clock to the station's next pass over Türkiye. Done once;
+        /// it waits for the orbit data (which may still be downloading) and is skipped if you have already taken control.
+        /// </summary>
+        void StartOverTurkiye()
+        {
+            if (_startDone || !_scene.IsRealPosition) return;
+            _startDone = true;
+            if (!IssMode) return;
+            _scene.JumpToPassNear(TurkiyeLat, TurkiyeLon, 500.0, DateTime.UtcNow);
+        }
+
+        /// <summary>Back to ISS mode: the station's real position, in real time.</summary>
+        public void ResetToIss()
+        {
+            _startDone = true;                  // a manual reset wins over the start-up jump
+            _scene.TimeOffsetSeconds = 0.0;
+            _scene.AlongTrackKm = 0.0;
+            _scene.CrossTrackKm = 0.0;
+            _scene.AltitudeOffsetKm = 0.0;
+            _scene.WarpRate = 0.0;
+        }
+
+        /// <summary>Advances the scene by one step and refreshes the panels (used by the editor capture).</summary>
+        public void Tick(float dt)
+        {
+            StartOverTurkiye();
+            HoldOrbit();
+            _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
+            _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, 1f);
+            UpdateHud();
+        }
+
+        // ------------------------------------------------------------------ telemetry panels
+
+        static Mesh QuadMesh(float w, float h)
+        {
+            Mesh m = new Mesh();
+            m.vertices = new[] { new Vector3(-w * 0.5f, -h * 0.5f, 0f), new Vector3(w * 0.5f, -h * 0.5f, 0f), new Vector3(-w * 0.5f, h * 0.5f, 0f), new Vector3(w * 0.5f, h * 0.5f, 0f) };
+            m.triangles = new[] { 0, 2, 1, 2, 3, 1 };
+            m.RecalculateBounds();
+            return m;
+        }
+
+        TextMesh HudText3D(Transform parent, Vector3 pos, Color c)
+        {
+            if (_font == null)
+            {
+                try { _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf"); }
+                catch (Exception) { _font = null; }
+                if (_font == null) _font = Font.CreateDynamicFontFromOSFont("Arial", 64);
+            }
+            GameObject go = new GameObject("Text");
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = pos;
+            TextMesh tm = go.AddComponent<TextMesh>();
+            tm.font = _font;
+            tm.fontSize = 64;
+            tm.characterSize = HudText / 5.2f;
+            tm.anchor = TextAnchor.UpperLeft;
+            tm.alignment = TextAlignment.Left;
+            tm.color = c;
+            Renderer r = go.GetComponent<Renderer>();
+            if (_font != null) r.sharedMaterial = _font.material;
+            r.sortingOrder = 30;
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            r.receiveShadows = false;
+            return tm;
+        }
+
+        /// <summary>One panel fixed to the head, in an upper corner of the view; returns its two text columns.</summary>
+        void BuildPanel(float side, out TextMesh names, out TextMesh values)
+        {
+            Transform root = new GameObject("Hud").transform;
+            root.SetParent(_cam.transform, false);
+            root.localPosition = new Vector3(side * HudX, HudY, HudDistance);
+            root.localRotation = Quaternion.identity;
+            float h = HudRows * HudLine + 0.03f;
+            Material back = new Material(Resources.Load<Shader>("IssView/Hud"));
+            back.color = new Color(0.05f, 0.20f, 0.52f, 0.55f);        // see-through blue, dark enough to read white text over bright land
+            back.renderQueue = 3000;
+            GameObject bg = new GameObject("Back");
+            bg.transform.SetParent(root, false);
+            bg.AddComponent<MeshFilter>().sharedMesh = QuadMesh(HudW, h);
+            MeshRenderer mr = bg.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = back;
+            mr.sortingOrder = 10;
+            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            mr.receiveShadows = false;
+            float left = -HudW * 0.5f + 0.018f, top = h * 0.5f - 0.014f;
+            names = HudText3D(root, new Vector3(left, top, -0.002f), new Color(0.60f, 0.78f, 1f));
+            values = HudText3D(root, new Vector3(left + HudValueX, top, -0.002f), Color.white);
+        }
+
+        void BuildHud()
+        {
+            BuildPanel(-1f, out _leftNames, out _leftValues);
+            BuildPanel(1f, out _rightNames, out _rightValues);
+            _leftNames.text = "MODE\nDATE (UTC)\nTIME (UTC)\nTIME (TR)\nLATITUDE\nLONGITUDE\nALTITUDE\nLIGHT";
+            _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\nA / X\nB / Y";
+        }
+
+        static string F(double v, string format) { return v.ToString(format, Inv); }
+
+        static string Span(double seconds)
+        {
+            double a = Math.Abs(seconds);
+            string sign = seconds < 0 ? "-" : "+";
+            if (a < 120.0) return sign + F(a, "0") + " s";
+            if (a < 7200.0) return sign + F(a / 60.0, "0.0") + " min";
+            if (a < 172800.0) return sign + F(a / 3600.0, "0.0") + " h";
+            return sign + F(a / 86400.0, "0.0") + " d";
+        }
+
+        void UpdateHud()
+        {
+            if (_leftValues == null) return;
+            OrbitScene s = _scene;
+            DateTime t = s.SimulatedUtc;
+            string mode = IssMode ? "ISS LIVE" : OnOrbit ? "ISS ORBIT" : "FREE FLIGHT";
+            if (s.TimeOffsetSeconds != 0.0) mode += "   " + Span(s.TimeOffsetSeconds);
+            _sb.Length = 0;
+            _sb.Append(mode).Append('\n');
+            _sb.Append(t.ToString("yyyy-MM-dd", Inv)).Append('\n');
+            _sb.Append(t.ToString("HH:mm:ss", Inv)).Append('\n');
+            _sb.Append(t.AddHours(3).ToString("HH:mm:ss", Inv)).Append('\n');
+            _sb.Append(F(Math.Abs(s.LatitudeDeg), "0.000")).Append("° ").Append(s.LatitudeDeg >= 0 ? 'N' : 'S').Append('\n');
+            _sb.Append(F(Math.Abs(s.LongitudeDeg), "0.000")).Append("° ").Append(s.LongitudeDeg >= 0 ? 'E' : 'W').Append('\n');
+            // High up: height above the reference ellipsoid (the usual figure for the station). Low down: height above
+            // the ground as it is drawn, so that it reaches the minimum when you are at the bottom.
+            double k = Math.Max(0.0, Math.Min(1.0, (s.HeightKm - 50.0) / 250.0));
+            double alt = s.HeightKm + (s.AltitudeKm - s.HeightKm) * k;
+            _sb.Append(F(alt, alt < 100.0 ? "0.00" : "0.0")).Append(" km\n");
+            _sb.Append(s.AlwaysDay ? "ALWAYS DAY" : "REAL DAY / NIGHT");
+            string left = _sb.ToString();
+            if (_leftValues.text != left) _leftValues.text = left;
+
+            _sb.Length = 0;
+            double drift = DriftFactor;
+            _sb.Append(F(s.OrbitalSpeedKmS * drift, "0.000")).Append(" km/s   ").Append(F(s.OrbitalSpeedKmS * drift * 3600.0, "0")).Append(" km/h\n");
+            _sb.Append(F(s.GroundSpeedKmS * drift, "0.000")).Append(" km/s over ground\n");
+            _sb.Append(F(s.HeadingDeg, "0.0")).Append("°\n");
+            _sb.Append(F(s.OrbitPeriodMinutes, "0.0")).Append(" min per orbit\n");
+            _sb.Append(s.InSunlight ? "DAYLIGHT" : "ECLIPSE (Earth's shadow)").Append('\n');
+            _sb.Append(s.IsRealPosition ? s.TleSource + ", " + F(s.TleAgeDays, "0.0") + " d old" : "SAMPLE ORBIT - not the real position").Append('\n');
+            _sb.Append(IssMode ? "you are at the station" : "press to return to the ISS").Append('\n');
+            _sb.Append(s.AlwaysDay ? "press for real day / night" : "press for always day");
+            string right = _sb.ToString();
+            if (_rightValues.text != right) _rightValues.text = right;
+        }
+
+        // ------------------------------------------------------------------ head tracking
+
+        static bool XrRunning()
+        {
+            SubsystemManager.GetSubsystems(Displays);
+            for (int i = 0; i < Displays.Count; i++)
+                if (Displays[i] != null && Displays[i].running) return true;
+            return false;
+        }
+
+        static bool HeadPose(out Vector3 pos, out Quaternion rot)
+        {
+            pos = Vector3.zero;
+            rot = Quaternion.identity;
+            InputDevice eye = InputDevices.GetDeviceAtXRNode(XRNode.CenterEye);
+            if (eye.isValid && eye.TryGetFeatureValue(CommonUsages.centerEyePosition, out pos)
+                && eye.TryGetFeatureValue(CommonUsages.centerEyeRotation, out rot)) return true;
+            InputDevice head = InputDevices.GetDeviceAtXRNode(XRNode.Head);
+            return head.isValid && head.TryGetFeatureValue(CommonUsages.devicePosition, out pos)
+                   && head.TryGetFeatureValue(CommonUsages.deviceRotation, out rot);
+        }
+
+        void BeforeRender()
+        {
+            // Read the head pose again right before rendering (lowest latency).
+            if (_cam == null || !XrRunning()) return;
+            Vector3 p;
+            Quaternion r;
+            if (HeadPose(out p, out r)) _cam.transform.SetLocalPositionAndRotation(p, r);
+        }
+
+        /// <summary>
+        /// Uses the eye-level (device) tracking origin so that the head starts at the station's position. If only a
+        /// floor origin is available the tracking space is lowered by a typical seated eye height instead.
+        /// </summary>
+        void EnsureOrigin()
+        {
+            SubsystemManager.GetSubsystems(Inputs);
+            for (int i = 0; i < Inputs.Count; i++)
+            {
+                XRInputSubsystem ins = Inputs[i];
+                if (ins == null || !ins.running) continue;
+                if (!_originSet)
+                {
+                    _originSet = true;
+                    if ((ins.GetSupportedTrackingOriginModes() & TrackingOriginModeFlags.Device) != 0)
+                        ins.TrySetTrackingOriginMode(TrackingOriginModeFlags.Device);
+                }
+                float y = ins.GetTrackingOriginMode() == TrackingOriginModeFlags.Floor ? -1.2f : 0f;
+                if (Mathf.Abs(_track.localPosition.y - y) > 1e-4f) _track.localPosition = new Vector3(0f, y, 0f);
+                return;
+            }
+        }
+
+        // ------------------------------------------------------------------ controls
+
+        static Vector2 Stick(XRNode node)
+        {
+            Vector2 v = Vector2.zero;
+            InputDevice d = InputDevices.GetDeviceAtXRNode(node);
+            if (d.isValid) d.TryGetFeatureValue(CommonUsages.primary2DAxis, out v);
+            return v;
+        }
+
+        /// <summary>primary = A / X, otherwise B / Y.</summary>
+        static bool Button(XRNode node, bool primary)
+        {
+            bool down = false;
+            InputDevice d = InputDevices.GetDeviceAtXRNode(node);
+            return d.isValid && d.TryGetFeatureValue(primary ? CommonUsages.primaryButton : CommonUsages.secondaryButton, out down) && down;
+        }
+
+        static float Dead(float v, float zone)
+        {
+            float a = Mathf.Abs(v);
+            return a <= zone ? 0f : Mathf.Sign(v) * (a - zone) / (1f - zone);
+        }
+
+        /// <summary>
+        /// Applies free-flight input. forward, side and climb are in -1 .. 1. Forward / side are relative to where you
+        /// are looking (the view direction projected on the horizontal plane), so after turning you fly the way you
+        /// face. Speed is cubic in the push, and speed and climb rate grow with height so they feel the same anywhere.
+        /// </summary>
+        /// <summary>
+        /// Share of the orbital motion that is left at your height: 1 from 150 km up, falling smoothly to 0 at the
+        /// lowest height. An orbit that low is not physical anyway; this lets you come to a stop over a place.
+        /// </summary>
+        double DriftFactor
+        {
+            get
+            {
+                double x = (_scene.HeightKm - OrbitScene.MinAltitudeKm) / (SlowBelowKm - OrbitScene.MinAltitudeKm);
+                x = Math.Max(0.0, Math.Min(1.0, x));
+                return x * x * (3.0 - 2.0 * x);
+            }
+        }
+
+        DateTime _holdUtc;
+
+        /// <summary>
+        /// The position follows the clock, so holding back the clock is what slows the orbital motion. The real time
+        /// that has passed is used (not the frame time), so nothing slips through on a slow frame.
+        /// </summary>
+        void HoldOrbit()
+        {
+            DateTime now = DateTime.UtcNow;
+            double real = _holdUtc.Ticks == 0 ? 0.0 : Math.Max(0.0, Math.Min(60.0, (now - _holdUtc).TotalSeconds));
+            _holdUtc = now;
+            double drift = DriftFactor;
+            if (drift < 1.0) _scene.TimeOffsetSeconds -= (1.0 - drift) * real;
+        }
+
+        void Fly(float forward, float side, float climb, float dt)
+        {
+            double height = Math.Max(OrbitScene.MinAltitudeKm, _scene.HeightKm);
+            // The direction you look in, in the untilted frame (where +Y is straight up from the ground).
+            Vector3 look = Quaternion.Inverse(_scene.ViewTilt) * _cam.transform.forward;
+            look.y = 0f;
+            look = look.sqrMagnitude > 1e-4f ? look.normalized : Vector3.forward;
+            Vector3 right = new Vector3(look.z, 0f, -look.x);
+            float f = forward * forward * forward, sd = side * side * side;
+            Vector3 move = look * f + right * sd;                   // world frame: +Z along the track, +X to its right
+            // Never slower than 0.15 km/s at full stick, so you can still move around near the ground.
+            // Never faster than about a quarter of the way round the globe in three seconds.
+            double speed = Math.Max(0.15, Math.Min(3500.0, MaxFlySpeedKmS * (height / 420.0)));
+            _scene.AlongTrackKm += move.z * speed * dt;
+            _scene.CrossTrackKm += move.x * speed * dt;
+            _scene.WarpRate = move.magnitude * speed / 7.66;
+            if (climb != 0f)
+            {
+                double target = height * Math.Exp(climb * 0.9 * dt);
+                target = Math.Max(OrbitScene.MinAltitudeKm, Math.Min(OrbitScene.MaxAltitudeKm, target));
+                _scene.AltitudeOffsetKm += target - height;
+            }
+        }
+
+        void Update()
+        {
+            if (_rig == null) return;
+            float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
+            bool reset, light;
+            if (XrRunning())
+            {
+                EnsureOrigin();
+                Vector3 hp;
+                Quaternion hr;
+                if (HeadPose(out hp, out hr)) _cam.transform.SetLocalPositionAndRotation(hp, hr);
+                Vector2 ls = Stick(XRNode.LeftHand), rs = Stick(XRNode.RightHand);
+                // Left stick: the dominant axis only, so that turning does not change your height and the other way round.
+                bool lsTurn = Mathf.Abs(ls.x) > Mathf.Abs(ls.y);
+                if (lsTurn && _snapArmed && Mathf.Abs(ls.x) > 0.7f)
+                {
+                    _rig.Rotate(0f, Mathf.Sign(ls.x) * 30f, 0f, UnityEngine.Space.World);
+                    _snapArmed = false;
+                }
+                else if (Mathf.Abs(ls.x) < 0.3f) _snapArmed = true;
+                Fly(Dead(rs.y, 0.2f), Dead(rs.x, 0.25f), lsTurn ? 0f : Dead(ls.y, 0.25f), dt);
+                reset = Button(XRNode.RightHand, true) || Button(XRNode.LeftHand, true);
+                light = Button(XRNode.RightHand, false) || Button(XRNode.LeftHand, false);
+            }
+            else
+            {
+                Mouse mouse = Mouse.current;
+                Keyboard kb = Keyboard.current;
+                if (mouse != null && mouse.rightButton.isPressed)
+                {
+                    Vector2 d = mouse.delta.ReadValue();
+                    _yaw += d.x * 0.15f;
+                    _pitch = Mathf.Clamp(_pitch - d.y * 0.15f, -89f, 89f);
+                }
+                float fwdIn = 0f, side = 0f, climb = 0f;
+                reset = false;
+                light = false;
+                if (kb != null)
+                {
+                    if (kb.wKey.isPressed) fwdIn += 1f;
+                    if (kb.sKey.isPressed) fwdIn -= 1f;
+                    if (kb.dKey.isPressed) side += 1f;
+                    if (kb.aKey.isPressed) side -= 1f;
+                    if (kb.eKey.isPressed) climb += 1f;
+                    if (kb.qKey.isPressed) climb -= 1f;
+                    reset = kb.rKey.isPressed || kb.spaceKey.isPressed;
+                    light = kb.nKey.isPressed;
+                }
+                Fly(fwdIn, side, climb, dt);
+                _cam.transform.localPosition = Vector3.zero;
+                _cam.transform.localRotation = Quaternion.Euler(_pitch, _yaw, 0f);
+            }
+            if (reset && !_buttonPrev) ResetToIss();
+            _buttonPrev = reset;
+            if (light && !_lightPrev) _scene.AlwaysDay = !_scene.AlwaysDay;
+            _lightPrev = light;
+
+            StartOverTurkiye();
+            HoldOrbit();
+            _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
+            _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, dt);
+            _hudT += dt;
+            if (_hudT >= 0.1f)
+            {
+                _hudT = 0f;
+                UpdateHud();
+            }
+        }
+    }
+}

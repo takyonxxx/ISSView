@@ -1,0 +1,54 @@
+# Folders Unity generates
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+/[Rr]ecordings/
+
+# Build output
+*.apk
+*.aab
+*.unitypackage
+*.app
+
+# IDE / solution files (Unity regenerates them)
+.vs/
+.vscode/
+.idea/
+.gradle/
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+.vsconfig
+
+# Crash / profiling leftovers
+sysinfo.txt
+crashlytics-build.properties
+*.stackdump
+
+# Operating system
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Android (gradle / cmake) build leftovers
+.utmp/
+
+# Meta files of empty folders Unity left behind while the XR settings were rebuilt
+/Assets/XR 1.meta
+/Assets/XR/Settings 1.meta

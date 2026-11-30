@@ -1,0 +1,259 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace IssView
+{
+    /// <summary>
+    /// Names of important places, shown on the Earth while you pass over them. Each label sits at the real position of
+    /// the place on the globe, always faces you and keeps the same apparent size whatever the distance.
+    /// Three tiers: 1 = capitals of the world's largest metropolitan areas, seas and other landmarks seen from far away,
+    /// 2 = major cities, 3 = regional detail (mostly Türkiye). The lower you fly, the more tiers are shown.
+    /// Coordinates are approximate (about 0.1 degree); this is a hand-written list, not a gazetteer.
+    /// </summary>
+    public class PlaceLabels
+    {
+        struct Place
+        {
+            public string name;
+            public float lat, lon;
+            public int tier;
+            public V3d dir;
+        }
+
+        class Label
+        {
+            public Transform root;
+            public TextMesh text, shadow;
+            public int place = -1;
+        }
+
+        const int MaxLabels = 36;
+        const float R = OrbitScene.R;
+        static readonly float[] TierRangeKm = { 0f, 2600f, 1500f, 800f };      // at the station's height
+        static readonly float[] TierSizeDeg = { 0f, 1.25f, 1.0f, 0.85f };       // apparent height of the letters
+
+        readonly List<Place> _places = new List<Place>(256);
+        readonly List<Label> _labels = new List<Label>(MaxLabels);
+        readonly List<int> _pick = new List<int>(64);
+        Transform _root;
+        Font _font;
+        float _selectT = 99f;
+
+        void Add(int tier, string name, float lat, float lon)
+        {
+            Place p;
+            p.name = name;
+            p.lat = lat;
+            p.lon = lon;
+            p.tier = tier;
+            p.dir = Astro.DirFromLatLon(lat, lon);
+            _places.Add(p);
+        }
+
+        void FillPlaces()
+        {
+            // ---- Tier 1: seen from far away
+            Add(1, "Istanbul", 41.01f, 28.98f); Add(1, "Ankara", 39.93f, 32.86f); Add(1, "London", 51.51f, -0.13f);
+            Add(1, "Paris", 48.86f, 2.35f); Add(1, "Berlin", 52.52f, 13.40f); Add(1, "Madrid", 40.42f, -3.70f);
+            Add(1, "Rome", 41.90f, 12.50f); Add(1, "Moscow", 55.75f, 37.62f); Add(1, "Cairo", 30.04f, 31.24f);
+            Add(1, "Tehran", 35.69f, 51.39f); Add(1, "Baghdad", 33.31f, 44.37f); Add(1, "Riyadh", 24.71f, 46.68f);
+            Add(1, "Dubai", 25.20f, 55.27f); Add(1, "Karachi", 24.86f, 67.01f); Add(1, "Delhi", 28.61f, 77.21f);
+            Add(1, "Mumbai", 19.08f, 72.88f); Add(1, "Dhaka", 23.81f, 90.41f); Add(1, "Bangkok", 13.76f, 100.50f);
+            Add(1, "Singapore", 1.35f, 103.82f); Add(1, "Jakarta", -6.21f, 106.85f); Add(1, "Beijing", 39.90f, 116.41f);
+            Add(1, "Shanghai", 31.23f, 121.47f); Add(1, "Hong Kong", 22.32f, 114.17f); Add(1, "Seoul", 37.57f, 126.98f);
+            Add(1, "Tokyo", 35.68f, 139.69f); Add(1, "Manila", 14.60f, 120.98f); Add(1, "Sydney", -33.87f, 151.21f);
+            Add(1, "Lagos", 6.52f, 3.38f); Add(1, "Kinshasa", -4.44f, 15.27f); Add(1, "Nairobi", -1.29f, 36.82f);
+            Add(1, "Johannesburg", -26.20f, 28.05f); Add(1, "Cape Town", -33.92f, 18.42f); Add(1, "New York", 40.71f, -74.01f);
+            Add(1, "Los Angeles", 34.05f, -118.24f); Add(1, "Chicago", 41.88f, -87.63f); Add(1, "Houston", 29.76f, -95.37f);
+            Add(1, "Mexico City", 19.43f, -99.13f); Add(1, "Bogota", 4.71f, -74.07f); Add(1, "Lima", -12.05f, -77.04f);
+            Add(1, "Sao Paulo", -23.55f, -46.63f); Add(1, "Rio de Janeiro", -22.91f, -43.17f); Add(1, "Buenos Aires", -34.60f, -58.38f);
+            Add(1, "Santiago", -33.45f, -70.67f); Add(1, "Toronto", 43.65f, -79.38f);
+            Add(1, "BLACK SEA", 43.3f, 34.5f); Add(1, "MEDITERRANEAN SEA", 34.5f, 20.0f); Add(1, "CASPIAN SEA", 41.5f, 50.8f);
+            Add(1, "RED SEA", 20.5f, 38.5f); Add(1, "PERSIAN GULF", 26.8f, 51.5f); Add(1, "SAHARA", 23.0f, 12.0f);
+            Add(1, "ARABIAN DESERT", 22.0f, 48.0f); Add(1, "HIMALAYA", 28.3f, 85.0f); Add(1, "ALPS", 46.5f, 9.8f);
+            Add(1, "ANDES", -17.0f, -68.5f); Add(1, "AMAZON", -3.5f, -62.0f); Add(1, "GREAT LAKES", 45.0f, -84.5f);
+            Add(1, "CARIBBEAN SEA", 15.5f, -75.0f); Add(1, "GULF OF MEXICO", 25.0f, -90.0f); Add(1, "LAKE VICTORIA", -1.0f, 33.0f);
+            Add(1, "MADAGASCAR", -19.0f, 46.7f); Add(1, "BAY OF BENGAL", 15.0f, 88.0f); Add(1, "SEA OF JAPAN", 40.0f, 135.0f);
+            Add(1, "TIBET", 32.5f, 88.0f); Add(1, "GOBI", 43.5f, 105.0f); Add(1, "SIBERIA", 51.6f, 100.0f);
+            Add(1, "ATLANTIC OCEAN", 30.0f, -42.0f); Add(1, "SOUTH ATLANTIC", -22.0f, -15.0f); Add(1, "PACIFIC OCEAN", 15.0f, -150.0f);
+            Add(1, "SOUTH PACIFIC", -25.0f, -130.0f); Add(1, "INDIAN OCEAN", -20.0f, 80.0f); Add(1, "AUSTRALIA", -25.0f, 134.0f);
+            Add(1, "NEW ZEALAND", -41.5f, 173.0f); Add(1, "PATAGONIA", -46.0f, -70.0f); Add(1, "HAWAII", 20.5f, -157.0f);
+
+            // ---- Tier 2: major cities and features
+            Add(2, "Izmir", 38.42f, 27.14f); Add(2, "Antalya", 36.90f, 30.70f); Add(2, "Adana", 37.00f, 35.32f);
+            Add(2, "Bursa", 40.19f, 29.06f); Add(2, "Konya", 37.87f, 32.48f); Add(2, "Trabzon", 41.00f, 39.72f);
+            Add(2, "Gaziantep", 37.07f, 37.38f); Add(2, "Diyarbakir", 37.91f, 40.24f); Add(2, "Erzurum", 39.90f, 41.27f);
+            Add(2, "Van", 38.49f, 43.38f); Add(2, "Athens", 37.98f, 23.73f); Add(2, "Sofia", 42.70f, 23.32f);
+            Add(2, "Bucharest", 44.43f, 26.10f); Add(2, "Belgrade", 44.79f, 20.45f); Add(2, "Budapest", 47.50f, 19.04f);
+            Add(2, "Vienna", 48.21f, 16.37f); Add(2, "Prague", 50.08f, 14.44f); Add(2, "Warsaw", 52.23f, 21.01f);
+            Add(2, "Kyiv", 50.45f, 30.52f); Add(2, "Minsk", 53.90f, 27.57f); Add(2, "Stockholm", 59.33f, 18.07f);
+            Add(2, "Copenhagen", 55.68f, 12.57f); Add(2, "Amsterdam", 52.37f, 4.90f); Add(2, "Brussels", 50.85f, 4.35f);
+            Add(2, "Munich", 48.14f, 11.58f); Add(2, "Milan", 45.46f, 9.19f); Add(2, "Barcelona", 41.39f, 2.17f);
+            Add(2, "Lisbon", 38.72f, -9.14f); Add(2, "Dublin", 53.35f, -6.26f); Add(2, "Casablanca", 33.57f, -7.59f);
+            Add(2, "Algiers", 36.75f, 3.06f); Add(2, "Tunis", 36.81f, 10.18f); Add(2, "Tripoli", 32.89f, 13.19f);
+            Add(2, "Alexandria", 31.20f, 29.92f); Add(2, "Jerusalem", 31.78f, 35.22f); Add(2, "Beirut", 33.89f, 35.50f);
+            Add(2, "Damascus", 33.51f, 36.29f); Add(2, "Aleppo", 36.20f, 37.16f); Add(2, "Nicosia", 35.17f, 33.36f);
+            Add(2, "Tbilisi", 41.72f, 44.79f); Add(2, "Yerevan", 40.18f, 44.51f); Add(2, "Baku", 40.41f, 49.87f);
+            Add(2, "Tabriz", 38.08f, 46.29f); Add(2, "Kuwait City", 29.38f, 47.99f); Add(2, "Doha", 25.29f, 51.53f);
+            Add(2, "Jeddah", 21.49f, 39.19f); Add(2, "Mecca", 21.39f, 39.86f); Add(2, "Muscat", 23.59f, 58.41f);
+            Add(2, "Kabul", 34.56f, 69.21f); Add(2, "Tashkent", 41.30f, 69.24f); Add(2, "Almaty", 43.24f, 76.89f);
+            Add(2, "Lahore", 31.55f, 74.34f); Add(2, "Kolkata", 22.57f, 88.36f); Add(2, "Chennai", 13.08f, 80.27f);
+            Add(2, "Bengaluru", 12.97f, 77.59f); Add(2, "Colombo", 6.93f, 79.86f); Add(2, "Kathmandu", 27.72f, 85.32f);
+            Add(2, "Yangon", 16.87f, 96.20f); Add(2, "Hanoi", 21.03f, 105.85f); Add(2, "Ho Chi Minh City", 10.82f, 106.63f);
+            Add(2, "Kuala Lumpur", 3.14f, 101.69f); Add(2, "Chengdu", 30.57f, 104.07f); Add(2, "Guangzhou", 23.13f, 113.26f);
+            Add(2, "Wuhan", 30.59f, 114.31f); Add(2, "Taipei", 25.03f, 121.57f); Add(2, "Osaka", 34.69f, 135.50f);
+            Add(2, "Ulaanbaatar", 47.89f, 106.91f); Add(2, "Perth", -31.95f, 115.86f); Add(2, "Melbourne", -37.81f, 144.96f);
+            Add(2, "Brisbane", -27.47f, 153.03f); Add(2, "Auckland", -36.85f, 174.76f); Add(2, "Khartoum", 15.50f, 32.56f);
+            Add(2, "Addis Ababa", 9.03f, 38.74f); Add(2, "Dar es Salaam", -6.79f, 39.21f); Add(2, "Luanda", -8.84f, 13.23f);
+            Add(2, "Accra", 5.60f, -0.19f); Add(2, "Dakar", 14.72f, -17.47f); Add(2, "Abuja", 9.06f, 7.49f);
+            Add(2, "Washington", 38.91f, -77.04f); Add(2, "Miami", 25.76f, -80.19f); Add(2, "Atlanta", 33.75f, -84.39f);
+            Add(2, "Dallas", 32.78f, -96.80f); Add(2, "Denver", 39.74f, -104.99f); Add(2, "San Francisco", 37.77f, -122.42f);
+            Add(2, "Seattle", 47.61f, -122.33f); Add(2, "Vancouver", 49.28f, -123.12f); Add(2, "Montreal", 45.50f, -73.57f);
+            Add(2, "Havana", 23.11f, -82.37f); Add(2, "Panama City", 8.98f, -79.52f); Add(2, "Caracas", 10.48f, -66.90f);
+            Add(2, "Quito", -0.18f, -78.47f); Add(2, "La Paz", -16.49f, -68.12f); Add(2, "Brasilia", -15.79f, -47.88f);
+            Add(2, "Montevideo", -34.90f, -56.16f);
+            Add(2, "AEGEAN SEA", 38.5f, 25.2f); Add(2, "SEA OF MARMARA", 40.67f, 28.3f); Add(2, "CYPRUS", 35.0f, 33.2f);
+            Add(2, "CRETE", 35.2f, 24.9f); Add(2, "CRIMEA", 45.2f, 34.3f); Add(2, "CAUCASUS", 42.7f, 44.0f);
+            Add(2, "ANATOLIA", 38.9f, 34.0f); Add(2, "NILE DELTA", 31.0f, 31.0f); Add(2, "SINAI", 29.5f, 34.0f);
+            Add(2, "MESOPOTAMIA", 32.5f, 45.0f); Add(2, "ADRIATIC SEA", 43.0f, 15.5f); Add(2, "SICILY", 37.6f, 14.1f);
+            Add(2, "PYRENEES", 42.7f, 0.7f); Add(2, "BALTIC SEA", 57.0f, 19.5f); Add(2, "ARAL SEA", 45.0f, 60.0f);
+            Add(2, "LAKE BAIKAL", 53.5f, 108.0f); Add(2, "FLORIDA", 28.0f, -81.6f); Add(2, "BAJA CALIFORNIA", 27.5f, -113.5f);
+            Add(2, "ROCKY MOUNTAINS", 44.0f, -110.0f); Add(2, "YUCATAN", 19.5f, -89.0f);
+
+            // ---- Tier 3: regional detail
+            Add(3, "Edirne", 41.68f, 26.56f); Add(3, "Canakkale", 40.15f, 26.41f); Add(3, "Balikesir", 39.65f, 27.89f);
+            Add(3, "Mugla", 37.22f, 28.36f); Add(3, "Fethiye", 36.62f, 29.12f); Add(3, "Denizli", 37.78f, 29.09f);
+            Add(3, "Eskisehir", 39.78f, 30.52f); Add(3, "Kocaeli", 40.77f, 29.92f); Add(3, "Zonguldak", 41.45f, 31.79f);
+            Add(3, "Kastamonu", 41.38f, 33.78f); Add(3, "Sinop", 42.03f, 35.15f); Add(3, "Samsun", 41.29f, 36.33f);
+            Add(3, "Kayseri", 38.73f, 35.48f); Add(3, "Sivas", 39.75f, 37.02f); Add(3, "Malatya", 38.35f, 38.31f);
+            Add(3, "Mersin", 36.81f, 34.64f); Add(3, "Hatay", 36.20f, 36.16f); Add(3, "Sanliurfa", 37.16f, 38.79f);
+            Add(3, "Mardin", 37.31f, 40.74f); Add(3, "Batman", 37.88f, 41.13f); Add(3, "Rize", 41.02f, 40.52f);
+            Add(3, "Kars", 40.60f, 43.10f); Add(3, "Hakkari", 37.58f, 43.74f); Add(3, "Alanya", 36.54f, 32.00f);
+            Add(3, "Bodrum", 37.03f, 27.43f); Add(3, "Cappadocia", 38.64f, 34.83f);
+            Add(3, "Lake Tuz", 38.75f, 33.40f); Add(3, "Lake Van", 38.65f, 42.90f); Add(3, "Mt Ararat", 39.70f, 44.30f);
+            Add(3, "Mt Erciyes", 38.53f, 35.45f); Add(3, "Bosphorus", 41.12f, 29.08f); Add(3, "Dardanelles", 40.20f, 26.40f);
+            Add(3, "Gulf of Iskenderun", 36.7f, 35.9f); Add(3, "Gulf of Antalya", 36.5f, 31.0f); Add(3, "Taurus Mountains", 37.0f, 33.0f);
+            Add(3, "Ataturk Dam", 37.48f, 38.32f); Add(3, "Rhodes", 36.2f, 28.0f); Add(3, "Thessaloniki", 40.64f, 22.94f);
+            Add(3, "Varna", 43.21f, 27.91f); Add(3, "Odesa", 46.48f, 30.73f); Add(3, "Batumi", 41.65f, 41.64f);
+            Add(3, "Mosul", 36.34f, 43.13f); Add(3, "Erbil", 36.19f, 44.01f); Add(3, "Latakia", 35.52f, 35.79f);
+            Add(3, "Suez Canal", 30.6f, 32.35f); Add(3, "Dead Sea", 31.5f, 35.5f);
+        }
+
+        public void Build(Transform parent)
+        {
+            FillPlaces();
+            _root = new GameObject("PlaceLabels").transform;
+            _root.SetParent(parent, false);
+            try { _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf"); }
+            catch (Exception) { _font = null; }
+            if (_font == null) _font = Font.CreateDynamicFontFromOSFont("Arial", 64);
+            for (int i = 0; i < MaxLabels; i++)
+            {
+                Label l = new Label();
+                l.root = new GameObject("Label").transform;
+                l.root.SetParent(_root, false);
+                // A dark copy slightly behind and below the text keeps it readable over bright ground.
+                l.shadow = MakeText(l.root, new Vector3(0.05f, -0.05f, 0.02f), new Color(0f, 0f, 0f, 0.85f), 29);
+                l.text = MakeText(l.root, Vector3.zero, Color.white, 30);
+                l.root.gameObject.SetActive(false);
+                _labels.Add(l);
+            }
+        }
+
+        TextMesh MakeText(Transform parent, Vector3 pos, Color c, int order)
+        {
+            GameObject go = new GameObject("Text");
+            go.transform.SetParent(parent, false);
+            go.transform.localPosition = pos;
+            TextMesh tm = go.AddComponent<TextMesh>();
+            tm.font = _font;
+            tm.fontSize = 64;
+            tm.characterSize = 1f / 5.2f;           // letters about 1 unit high; the label is scaled as a whole
+            tm.anchor = TextAnchor.LowerCenter;
+            tm.alignment = TextAlignment.Center;
+            tm.color = c;
+            Renderer r = go.GetComponent<Renderer>();
+            if (_font != null) r.sharedMaterial = _font.material;
+            r.sortingOrder = order;
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            r.receiveShadows = false;
+            return tm;
+        }
+
+        /// <summary>
+        /// Chooses which places to show (twice a second) and places their labels (every frame, the Earth moves).
+        /// up = the direction of the point below you (Earth-fixed), heightKm = your height above the ground.
+        /// </summary>
+        public void Update(Transform earth, Camera cam, V3d up, double heightKm, float dt)
+        {
+            if (_root == null || earth == null || cam == null) return;
+            _selectT += dt;
+            if (_selectT >= 0.5f)
+            {
+                _selectT = 0f;
+                Select(up, heightKm);
+            }
+            Vector3 camPos = cam.transform.position;
+            Quaternion face = Quaternion.LookRotation(cam.transform.forward, cam.transform.up);
+            for (int i = 0; i < _labels.Count; i++)
+            {
+                Label l = _labels[i];
+                if (l.place < 0) continue;
+                Place p = _places[l.place];
+                Vector3 n = earth.rotation * p.dir.ToUnity();
+                Vector3 pos = earth.position + n * (R + 2f);
+                Vector3 to = pos - camPos;
+                float dist = to.magnitude;
+                // Hide labels at or beyond the horizon (seen too flat to be useful).
+                // From far away the globe is too small for names: they would only pile up on it.
+                bool visible = heightKm < 5000.0 && Vector3.Dot(-to / dist, n) > 0.10f;
+                if (l.root.gameObject.activeSelf != visible) l.root.gameObject.SetActive(visible);
+                if (!visible) continue;
+                float size = dist * Mathf.Tan(TierSizeDeg[p.tier] * Mathf.Deg2Rad);
+                l.root.SetPositionAndRotation(pos, face);
+                l.root.localScale = new Vector3(size, size, size);
+            }
+        }
+
+        void Select(V3d up, double heightKm)
+        {
+            // Higher up the view is wider but the tiers thin out: tier 3 only near the station's height.
+            float k = (float)Math.Max(1.0, heightKm / 420.0);
+            _pick.Clear();
+            for (int i = 0; i < _places.Count; i++)
+            {
+                Place p = _places[i];
+                if (p.tier == 3 && k > 1.6f) continue;
+                if (p.tier == 2 && k > 4f) continue;
+                float range = TierRangeKm[p.tier] * Mathf.Min(k, 3f);
+                if (Astro.GroundDistanceKm(up, p.dir) <= range) _pick.Add(i);
+            }
+            // Too many: keep the ones that are nearest relative to how far their tier is shown, so that the detail
+            // right below you is not crowded out by big cities near the horizon.
+            if (_pick.Count > MaxLabels)
+            {
+                _pick.Sort((a, b) =>
+                    (Astro.GroundDistanceKm(up, _places[a].dir) / TierRangeKm[_places[a].tier])
+                    .CompareTo(Astro.GroundDistanceKm(up, _places[b].dir) / TierRangeKm[_places[b].tier]));
+                _pick.RemoveRange(MaxLabels, _pick.Count - MaxLabels);
+            }
+            for (int i = 0; i < _labels.Count; i++)
+            {
+                Label l = _labels[i];
+                int place = i < _pick.Count ? _pick[i] : -1;
+                if (place == l.place) continue;
+                l.place = place;
+                if (place < 0)
+                {
+                    l.root.gameObject.SetActive(false);
+                    continue;
+                }
+                string name = _places[place].name;
+                l.text.text = name;
+                l.shadow.text = name;
+                l.text.color = _places[place].tier == 1 ? new Color(1f, 0.95f, 0.70f) : Color.white;
+            }
+        }
+    }
+}
