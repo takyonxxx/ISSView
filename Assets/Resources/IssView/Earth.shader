@@ -15,6 +15,7 @@ Shader "IssView/Earth"
         _MainTex ("Texture", 2D) = "white" {}
         _Color ("Colour", Color) = (1, 1, 1, 1)
         _Zoom ("Tile zoom", Float) = 3
+        _MorphRadius ("Ground radius of this level (km)", Float) = 1000000
     }
     SubShader
     {
@@ -39,6 +40,16 @@ Shader "IssView/Earth"
             float _IssAlwaysDay;        // 1 = the whole globe is lit (no night side), 0 = real day / night
             float _IssFinestZoom;
             float _Zoom;
+            float _MorphRadius;
+            float4 _IssUpDir;           // the point below the viewer, as a direction in the Earth's own axes
+
+            struct appdata
+            {
+                float4 vertex : POSITION;
+                float2 texcoord : TEXCOORD0;
+                float2 texcoord1 : TEXCOORD1;   // x = how much higher the next coarser level's surface is here (km)
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
 
             struct v2f
             {
@@ -49,11 +60,16 @@ Shader "IssView/Earth"
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
-            v2f vert(appdata_base i)
+            v2f vert(appdata i)
             {
                 v2f o;
                 UNITY_SETUP_INSTANCE_ID(i);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                // Towards the outer edge of its level a tile takes the shape of the next coarser level, so that the
+                // two join without a step where this level ends (the tiles' own axes are the Earth's).
+                float3 radial = normalize(i.vertex.xyz);
+                float ground = 6371.0 * length(radial - _IssUpDir.xyz);
+                i.vertex.xyz += radial * (i.texcoord1.x * smoothstep(0.78 * _MorphRadius, 0.95 * _MorphRadius, ground));
                 o.pos = UnityObjectToClipPos(i.vertex);
                 o.uv = TRANSFORM_TEX(i.texcoord, _MainTex);
                 o.wpos = mul(unity_ObjectToWorld, i.vertex).xyz;

@@ -564,6 +564,10 @@ namespace IssView
             Shader.SetGlobalVector("_IssEarthCentre", _earth.position);
             Shader.SetGlobalFloat("_IssAlwaysDay", AlwaysDay ? 1f : 0f);
             Shader.SetGlobalFloat("_IssFinestZoom", _finest);
+            // The point below you in the Earth's own axes: the tiles blend into the next coarser level by their
+            // distance from it.
+            Vector3 upU = up.ToUnity();
+            Shader.SetGlobalVector("_IssUpDir", new Vector4(upU.x, upU.y, upU.z, 0f));
             // In the Earth's shadow: on the far side from the Sun and inside the shadow cylinder.
             double along = V3d.Dot(r, sunE);
             InSunlight = along > 0 || (r - sunE * along).Length > 6371.0;
@@ -720,23 +724,26 @@ namespace IssView
                 if (!File.Exists(TilePath(t)))
                     list.Add(new KeyValuePair<string, string>(TileAddress(t), TilePath(t)));
                 if (t.z < DemMinZoom) continue;
-                int ze = t.z - DemShift, xe = t.x >> DemShift, ye = t.y >> DemShift;
-                string dp = Elevation.FilePath(ze, xe, ye);
-                if (seen.Add(dp) && !File.Exists(dp))
-                    list.Add(new KeyValuePair<string, string>(Elevation.Address(ze, xe, ye), dp));
+                int ze = t.z - DemShift, gx = t.x * DemGrid, gy = t.y * DemGrid;
+                Elevation.AreaFiles(ze, gx, gy, gx + DemGrid, gy + DemGrid, list, seen);
+                Elevation.AreaFiles(ze - 1, gx >> 1, gy >> 1, (gx >> 1) + DemGrid / 2, (gy >> 1) + DemGrid / 2, list, seen);
             }
             return list;
         }
 
         /// <summary>
-        /// The heights for a tile: 2 = ready (km is set, or null for a level that is drawn flat), 3 = not available
-        /// (draw flat), 0 = still on its way.
+        /// Are the heights for a tile there? 2 = yes (or the level is drawn flat), 0 = still on their way. A tile needs
+        /// its own 17 x 17 heights (the last row and column belong to the neighbouring height tile when the tile lies
+        /// on its edge) and the 9 x 9 heights of the next coarser level, which it blends into towards the edge of its
+        /// level.
         /// </summary>
-        int DemFor(Tile t, out float[] km)
+        int DemFor(Tile t)
         {
-            km = null;
             if (t.z < DemMinZoom) return 2;
-            return _dem.Request(t.z - DemShift, t.x >> DemShift, t.y >> DemShift, out km);
+            int ze = t.z - DemShift, gx = t.x * DemGrid, gy = t.y * DemGrid;
+            int own = _dem.RequestArea(ze, gx, gy, gx + DemGrid, gy + DemGrid);
+            int coarse = _dem.RequestArea(ze - 1, gx >> 1, gy >> 1, (gx >> 1) + DemGrid / 2, (gy >> 1) + DemGrid / 2);
+            return own == 0 || coarse == 0 ? 0 : 2;
         }
 
         /// <summary>Shown tiles per zoom and how far the nearest one is from the point below you (for the capture log).</summary>
@@ -782,10 +789,9 @@ namespace IssView
                         File.WriteAllBytes(path, data);
                     }
                     catch (Exception) { }
-                    float[] km;
-                    if (DemFor(t, out km) != 0)
+                    if (DemFor(t) != 0)
                     {
-                        Show(t, data, km);
+                        Show(t, data);
                         budget--;
                     }
                     else
@@ -819,14 +825,13 @@ namespace IssView
                 if (File.Exists(path))
                 {
                     if (budget <= 0) continue;
-                    float[] km;
-                    if (DemFor(t, out km) == 0) continue;           // wait for the heights
+                    if (DemFor(t) == 0) continue;                   // wait for the heights
                     _pending.RemoveAt(i--);
                     byte[] data = null;
                     try { data = File.ReadAllBytes(path); } catch (Exception) { }
                     if (data != null && data.Length > 200)
                     {
-                        Show(t, data, km);
+                        Show(t, data);
                         budget--;
                     }
                     else
@@ -855,7 +860,7 @@ namespace IssView
             _failed++;
         }
 
-        void Show(Tile t, byte[] jpg, float[] km)
+        void Show(Tile t, byte[] jpg)
         {
             Texture2D tex = new Texture2D(2, 2, TextureFormat.RGB24, true);
             if (!tex.LoadImage(jpg, true))
@@ -868,10 +873,11 @@ namespace IssView
             tex.filterMode = FilterMode.Trilinear;
             tex.anisoLevel = 4;
             t.tex = tex;
-            t.mesh = TileMesh(t, km);
+            t.mesh = TileMesh(t, t.z >= DemMinZoom ? _dem : null);
             t.mat = new Material(_earthShader);
             t.mat.mainTexture = tex;
             t.mat.SetFloat("_Zoom", t.z);
+            t.mat.SetFloat("_MorphRadius", ZoomRadiusKm(t.z));
             t.mat.renderQueue = 1100 + t.z;           // finer zoom is drawn later, on top
             t.go = MeshObject(_earth, "Tile " + t.z + "/" + t.x + "/" + t.y, t.mesh, t.mat);
             t.state = 2;
@@ -879,20 +885,23 @@ namespace IssView
         }
 
         /// <summary>
-        /// A curved patch of the globe covering one Web Mercator tile. With heights (km: one height tile, see
-        /// Elevation) the patch gets the real relief, and a skirt hanging down from its edges that closes the small
-        /// gaps towards neighbours built from other height data.
+        /// A curved patch of the globe covering one Web Mercator tile. With height data the patch gets the real
+        /// relief (17 x 17 heights; the edges are read from the same pixels as the neighbouring tiles, so they fit).
+        /// Every vertex also carries, in the second UV set, how much higher the next coarser level's surface is at
+        /// that spot; the shader adds that towards the outer edge of the level, so that where a level ends its
+        /// surface is exactly the coarser one's and the two join without a step.
+        /// A skirt hangs down from the edges; it only shows while a neighbour is still loading.
         /// </summary>
-        static Mesh TileMesh(Tile t, float[] km)
+        static Mesh TileMesh(Tile t, Elevation dem)
         {
-            bool relief = km != null;
+            bool relief = dem != null;
             int g = relief ? DemGrid : (t.z <= 5 ? 16 : 8);
             int n = 1 << t.z;
             int row = g + 1, grid = row * row;
-            // Where this tile's 16 x 16 heights start inside the height tile.
-            int ox = (t.x & ((1 << DemShift) - 1)) * DemGrid, oy = (t.y & ((1 << DemShift) - 1)) * DemGrid;
+            int ze = t.z - DemShift, gx0 = t.x * DemGrid, gy0 = t.y * DemGrid;
             Vector3[] v = new Vector3[grid + (relief ? 4 * row : 0)];
             Vector2[] uv = new Vector2[v.Length];
+            Vector2[] morph = relief ? new Vector2[v.Length] : null;
             float[] h = new float[grid];
             for (int j = 0; j <= g; j++)
             {
@@ -901,7 +910,22 @@ namespace IssView
                 {
                     double lon = (t.x + (double)i / g) / n * 360.0 - 180.0;
                     int k = j * row + i;
-                    if (relief) h[k] = km[Math.Min(Elevation.Size - 1, oy + j) * Elevation.Size + Math.Min(Elevation.Size - 1, ox + i)];
+                    if (relief)
+                    {
+                        int cx = gx0 + i, cy = gy0 + j;
+                        h[k] = dem.Pixel(ze, cx, cy);
+                        // The coarser level's surface here. Its grid points are the even ones; in between, its
+                        // triangles are flat: along an edge the mean of the two ends, in the middle of a square the
+                        // mean of the two corners its diagonal joins (upper right and lower left).
+                        int u0 = cx >> 1, v0 = cy >> 1;
+                        bool ox = (cx & 1) != 0, oy = (cy & 1) != 0;
+                        float c;
+                        if (!ox && !oy) c = dem.Pixel(ze - 1, u0, v0);
+                        else if (ox && !oy) c = 0.5f * (dem.Pixel(ze - 1, u0, v0) + dem.Pixel(ze - 1, u0 + 1, v0));
+                        else if (!ox) c = 0.5f * (dem.Pixel(ze - 1, u0, v0) + dem.Pixel(ze - 1, u0, v0 + 1));
+                        else c = 0.5f * (dem.Pixel(ze - 1, u0 + 1, v0) + dem.Pixel(ze - 1, u0, v0 + 1));
+                        morph[k] = new Vector2(c - h[k], 0f);
+                    }
                     v[k] = Astro.DirFromLatLon(lat, lon).ToUnity() * (R + h[k]);
                     uv[k] = new Vector2((float)i / g, 1f - (float)j / g);
                 }
@@ -928,6 +952,7 @@ namespace IssView
                         int dst = grid + e * row + s;
                         v[dst] = v[src].normalized * (R + h[src] - drop);
                         uv[dst] = uv[src];
+                        morph[dst] = morph[src];
                         if (s == g) continue;
                         int src2 = e == 0 ? s + 1 : e == 1 ? g * row + s + 1 : e == 2 ? (s + 1) * row : (s + 1) * row + g;
                         int dst2 = dst + 1;
@@ -940,6 +965,7 @@ namespace IssView
             Mesh m = new Mesh();
             m.vertices = v;
             m.uv = uv;
+            if (relief) m.uv2 = morph;
             m.triangles = tri;
             m.RecalculateBounds();
             return m;

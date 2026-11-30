@@ -27,6 +27,25 @@ namespace IssView.EditorTools
             "com.unity.openxr.feature.input.oculustouch",               // Oculus Touch Controller Profile
         };
 
+        /// <summary>
+        /// Desktop (Standalone) builds must not start XR: the app would look for a headset on a PC that has an OpenXR
+        /// runtime. Switches "Initialize XR on Startup" off for Standalone if such settings exist; the Android (Quest)
+        /// settings are separate and stay as they are. Returns a line for the build log.
+        /// </summary>
+        public static string DisableOnDesktop()
+        {
+            XRGeneralSettingsPerBuildTarget per = AssetDatabase.LoadAssetAtPath<XRGeneralSettingsPerBuildTarget>(SettingsPath);
+            if (per == null) return "no XR settings";
+            XRGeneralSettings settings = per.SettingsForBuildTarget(BuildTargetGroup.Standalone);
+            if (settings == null) return "no XR settings for Standalone";
+            if (!settings.InitManagerOnStart) return "XR start-up already off for Standalone";
+            settings.InitManagerOnStart = false;
+            EditorUtility.SetDirty(settings);
+            EditorUtility.SetDirty(per);
+            AssetDatabase.SaveAssets();
+            return "XR start-up switched off for Standalone";
+        }
+
         /// <summary>Configures OpenXR for Quest and returns a short description of what was done.</summary>
         public static string Configure()
         {

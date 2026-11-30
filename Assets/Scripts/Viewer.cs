@@ -35,7 +35,8 @@ namespace IssView
     ///  - Y (left hand): far view. Jumps up to 20 000 km, where the Earth is a globe in front of you; pressing it
     ///    again takes you back to the height you came from.
     /// No headset (editor / desktop): W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode,
-    /// N = lighting, L = names, G = far view, hold the right mouse button to look around.
+    /// N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards /
+    /// away from what you look at, drag with the left mouse button = slide the ground (like dragging a map).
     /// Forward (+Z) is the direction the station is travelling in; the Earth scrolls towards you from ahead.
     /// </summary>
     public class Viewer : MonoBehaviour
@@ -60,6 +61,7 @@ namespace IssView
         // Direction of the motion that goes on while the sticks are at rest, in the viewer frame (x = to the right of
         // the station's track, y = along it). (0, 1) is the station's own direction of travel.
         Vector2 _driftDir = new Vector2(0f, 1f);
+        float _wheel;                                // mouse wheel push that is still being flown off
         double _farReturnKm;                         // > 0 while in the far view: the height to go back to
         const double FarViewKm = 20000.0;
         TextMesh _leftNames, _leftValues, _rightNames, _rightValues;
@@ -167,6 +169,7 @@ namespace IssView
         {
             StartOverTurkiye();
             HoldOrbit();
+            PlaceHud();
             _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
             _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, 1f);
             _sky.Update(_scene, _cam);
@@ -210,13 +213,45 @@ namespace IssView
             return tm;
         }
 
-        /// <summary>One panel fixed to the head, in an upper corner of the view; returns its two text columns.</summary>
+        Transform _hudLeft, _hudRight;
+        bool _hudDesktop;
+
+        /// <summary>
+        /// Where the panels sit. In the headset: left and right of the centre of the view, a little above it (the
+        /// corners of the view are too far out to read there). On a flat screen: in the top left and top right
+        /// corners of the window, whatever its shape.
+        /// </summary>
+        void PlaceHud()
+        {
+            if (_hudLeft == null || _hudRight == null) return;
+            float x = HudX, y = HudY;
+            bool desktop = !XrRunning();
+            if (desktop != _hudDesktop && _rightNames != null)
+            {
+                // The last two rows name the controls: controller buttons in the headset, keys on the desktop.
+                _hudDesktop = desktop;
+                _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\n" + (desktop ? "R  /  N\nL  /  G" : "A  /  B\nX  /  Y");
+            }
+            if (desktop)
+            {
+                const float margin = 0.03f;
+                float h = HudRows * HudLine + 0.03f;
+                float halfH = HudDistance * Mathf.Tan(_cam.fieldOfView * 0.5f * Mathf.Deg2Rad), halfW = halfH * _cam.aspect;
+                x = Mathf.Max(HudW * 0.5f + 0.01f, halfW - HudW * 0.5f - margin);
+                y = halfH - h * 0.5f - margin;
+            }
+            _hudLeft.localPosition = new Vector3(-x, y, HudDistance);
+            _hudRight.localPosition = new Vector3(x, y, HudDistance);
+        }
+
+        /// <summary>One panel fixed to the head; returns its two text columns. PlaceHud puts it in its place.</summary>
         void BuildPanel(float side, out TextMesh names, out TextMesh values)
         {
             Transform root = new GameObject("Hud").transform;
             root.SetParent(_cam.transform, false);
             root.localPosition = new Vector3(side * HudX, HudY, HudDistance);
             root.localRotation = Quaternion.identity;
+            if (side < 0f) _hudLeft = root; else _hudRight = root;
             float h = HudRows * HudLine + 0.03f;
             Material back = new Material(Resources.Load<Shader>("IssView/Hud"));
             back.color = new Color(0.10f, 0.11f, 0.12f, 0.30f);        // dark grey and very see-through: just enough to read white text over bright land
@@ -406,7 +441,33 @@ namespace IssView
             if (drift < 1.0) _scene.TimeOffsetSeconds -= (1.0 - drift) * real;
         }
 
-        void Fly(float forward, float side, float climb, float dt)
+        /// <summary>
+        /// Left mouse drag: the ground follows the mouse, like dragging a map. dx, dy = mouse movement in pixels.
+        /// </summary>
+        void Pan(float dx, float dy)
+        {
+            Quaternion untilt = Quaternion.Inverse(_scene.ViewTilt);
+            Vector3 right = untilt * _cam.transform.right;
+            right.y = 0f;
+            right = right.sqrMagnitude > 1e-4f ? right.normalized : Vector3.right;
+            // "Up the screen" over the ground: your forward direction, or your up direction when you look straight down.
+            Vector3 ahead = untilt * _cam.transform.forward;
+            ahead.y = 0f;
+            if (ahead.sqrMagnitude < 0.04f)
+            {
+                ahead = untilt * _cam.transform.up;
+                ahead.y = 0f;
+            }
+            ahead = ahead.sqrMagnitude > 1e-4f ? ahead.normalized : Vector3.forward;
+            // Ground distance one pixel covers below you.
+            double height = Math.Max(OrbitScene.MinAltitudeKm, _scene.HeightKm - _scene.GroundHeightKm);
+            double kmPerPixel = height * 2.0 * Math.Tan(_cam.fieldOfView * 0.5 * Mathf.Deg2Rad) / Math.Max(200, Screen.height);
+            Vector3 move = (right * -dx + ahead * -dy) * (float)kmPerPixel;
+            _scene.AlongTrackKm += move.z;
+            _scene.CrossTrackKm += move.x;
+        }
+
+        void Fly(float forward, float side, float climb, float dt, bool steer = true)
         {
             double height = Math.Max(OrbitScene.MinAltitudeKm, _scene.HeightKm);
             // Your line of sight and your right-hand side in the untilted frame: +Y straight up from the ground,
@@ -420,7 +481,7 @@ namespace IssView
             Vector3 move = look * f + right * sd;
             // The motion at rest keeps the direction you last flew in with the stick forward or back (over the
             // ground; looking straight down gives no direction, then the old one stays).
-            if (forward != 0f)
+            if (forward != 0f && steer)
             {
                 Vector2 h = new Vector2(look.x, look.z);
                 if (h.sqrMagnitude > 0.01f) _driftDir = h.normalized * Mathf.Sign(forward);
@@ -503,6 +564,18 @@ namespace IssView
                     _yaw += d.x * 0.15f;
                     _pitch = Mathf.Clamp(_pitch - d.y * 0.15f, -89f, 89f);
                 }
+                if (mouse != null && mouse.leftButton.isPressed && !mouse.rightButton.isPressed)
+                {
+                    Vector2 d = mouse.delta.ReadValue();
+                    if (d.sqrMagnitude > 0f) Pan(d.x, d.y);
+                }
+                if (mouse != null)
+                {
+                    // One notch is reported as 120 on Windows and as 1 on some other systems.
+                    float notch = mouse.scroll.ReadValue().y;
+                    if (Mathf.Abs(notch) > 10f) notch /= 120f;
+                    _wheel = Mathf.Clamp(_wheel + notch * 0.4f, -3f, 3f);
+                }
                 float fwdIn = 0f, side = 0f, climb = 0f;
                 reset = false;
                 light = false;
@@ -519,7 +592,16 @@ namespace IssView
                     names = kb.lKey.isPressed;
                     far = kb.gKey.isPressed;
                 }
-                Fly(fwdIn, side, climb, dt);
+                // The wheel flies you along your line of sight for a moment: each notch covers roughly a fifth of the
+                // way to what you look at. It does not change the direction you drift in.
+                bool keys = fwdIn != 0f;
+                if (Mathf.Abs(_wheel) > 0.01f)
+                {
+                    fwdIn = Mathf.Clamp(fwdIn + _wheel * 3f, -1f, 1f);
+                    _wheel *= Mathf.Exp(-5f * dt);
+                }
+                else _wheel = 0f;
+                Fly(fwdIn, side, climb, dt, keys);
                 _cam.transform.localPosition = Vector3.zero;
                 _cam.transform.localRotation = Quaternion.Euler(_pitch, _yaw, 0f);
             }
@@ -539,6 +621,7 @@ namespace IssView
 
             StartOverTurkiye();
             HoldOrbit();
+            PlaceHud();
             _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
             _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, dt);
             _sky.Update(_scene, _cam);

@@ -41,9 +41,9 @@ where the station really is right now, the sticks let you fly freely.
 | B (right hand) | Lighting: always day (the default, the whole Earth is lit) / real day and night |
 | X (left hand) | Names on / off: place names on the Earth and star / galaxy names on the sky |
 | Y (left hand) | Far view: jump up to 20 000 km, where the Earth is a globe in front of you; press again to go back to the height you came from |
-| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around |
+| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at, drag with the left mouse button = slide the ground like a map |
 
-Two telemetry panels (see-through dark grey) are fixed to the left and right of the view, a little above its centre:
+Two telemetry panels (see-through dark grey) are fixed to the left and right of the view, a little above its centre (in the Windows version: in the top left and top right corners of the window):
 
 - Left: mode (ISS LIVE / ISS ORBIT with the time offset / FREE FLIGHT), date and time in UTC, time in Türkiye (UTC+3),
   latitude, longitude, altitude, lighting mode.
@@ -63,6 +63,14 @@ flying fast only the coarse tiles are requested, so the ground is blurry until y
 4. Install on the headset with SideQuest or `adb install -r Build/IssView.apk`.
 
 The headset needs an internet connection: the orbit data and the Earth imagery are downloaded while the app runs.
+
+### Windows (desktop, no headset)
+
+Menu: **ISS View > Build Windows (Build folder)**. The platform is switched to Windows if needed, then the build is
+written to `Build/Windows/IssView.exe` (64 bit, Mono). XR is not started in this build, so it never waits for a
+headset; you fly with the keyboard and mouse controls listed above. The whole `Build/Windows` folder is the program:
+to pass it on, zip that folder. Switching between the Quest and the Windows build re-imports the textures for the
+other platform each time.
 
 To check the scene without a headset: **ISS View > Capture preview images** (`Logs/cap_*.png`).
 

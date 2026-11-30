@@ -15,6 +15,7 @@ namespace IssView.EditorTools
     ///    by Viewer.cs) and set as the only scene in the build list.
     ///  - Names: product name and Android package id are kept at "ISS View" / com.DefaultCompany.IssView.
     ///  - Menu: ISS View > Build Quest APK -> Build/IssView.apk (the result is also written to Logs/BuildResult.txt).
+    ///  - Menu: ISS View > Build Windows -> Build/Windows/IssView.exe, the desktop version (keyboard and mouse).
     ///  - Menu: ISS View > Capture preview images -> Logs/cap_*.png (to check the scene without a headset).
     /// </summary>
     [InitializeOnLoad]
@@ -24,6 +25,8 @@ namespace IssView.EditorTools
         const string OutputApk = "Build/IssView.apk";
         const string ResultPath = "Logs/BuildResult.txt";
         const string BuildFlag = "Logs/BuildQuestRequest.flag";
+        const string OutputExe = "Build/Windows/IssView.exe";
+        const string WindowsFlag = "Logs/BuildWindowsRequest.flag";
         const string ProductName = "ISS View";
         const string PackageId = "com.DefaultCompany.IssView";
 
@@ -37,6 +40,11 @@ namespace IssView.EditorTools
                 {
                     File.Delete(BuildFlag);
                     BuildQuest();
+                }
+                else if (File.Exists(WindowsFlag) && EditorUserBuildSettings.activeBuildTarget == BuildTarget.StandaloneWindows64)
+                {
+                    File.Delete(WindowsFlag);
+                    BuildWindows();
                 }
             };
         }
@@ -124,6 +132,63 @@ namespace IssView.EditorTools
             catch (Exception e)
             {
                 WriteResult("QUEST exception " + e);
+            }
+        }
+
+        /// <summary>
+        /// Builds the desktop version for Windows (64 bit, Mono): Build/Windows/IssView.exe. It runs without a headset
+        /// and is flown with keyboard and mouse (see the README). If the active platform is not Windows it is switched
+        /// first and the build starts by itself once the scripts have reloaded.
+        /// XR is not started in this build, so it never waits for a headset; the Quest build is not affected (the
+        /// setting is kept per platform).
+        /// </summary>
+        [MenuItem("ISS View/Build Windows (Build folder)")]
+        public static void BuildWindows()
+        {
+            try
+            {
+                EnsureScene();
+                EnsureNames();
+                if (EditorUserBuildSettings.activeBuildTarget != BuildTarget.StandaloneWindows64)
+                {
+                    Directory.CreateDirectory("Logs");
+                    File.WriteAllText(WindowsFlag, "platform switched, retry");
+                    WriteResult("WINDOWS switching the platform to Windows; the build starts right after");
+                    if (!EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Standalone, BuildTarget.StandaloneWindows64))
+                    {
+                        File.Delete(WindowsFlag);
+                        WriteResult("WINDOWS could not switch to Windows (is Windows Build Support installed?)");
+                        return;
+                    }
+                    EditorApplication.delayCall += () =>
+                    {
+                        if (!File.Exists(WindowsFlag)) return;
+                        File.Delete(WindowsFlag);
+                        BuildWindows();
+                    };
+                    return;
+                }
+                string xr = QuestXrSetup.DisableOnDesktop();
+                EditorUserBuildSettings.selectedBuildTargetGroup = BuildTargetGroup.Standalone;
+                PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
+                PlayerSettings.SetApplicationIdentifier(NamedBuildTarget.Standalone, PackageId);
+                PlayerSettings.fullScreenMode = FullScreenMode.FullScreenWindow;
+                PlayerSettings.runInBackground = true;
+                BuildPlayerOptions opts = new BuildPlayerOptions();
+                opts.scenes = new[] { ScenePath };
+                opts.locationPathName = OutputExe;
+                opts.target = BuildTarget.StandaloneWindows64;
+                opts.targetGroup = BuildTargetGroup.Standalone;
+                opts.options = BuildOptions.None;
+                Directory.CreateDirectory(Path.GetDirectoryName(OutputExe));
+                BuildReport report = BuildPipeline.BuildPlayer(opts);
+                BuildSummary s = report.summary;
+                WriteResult("WINDOWS result=" + s.result + " errors=" + s.totalErrors + " warnings=" + s.totalWarnings
+                    + " bytes=" + s.totalSize + " out=" + s.outputPath + " | XR: " + xr);
+            }
+            catch (Exception e)
+            {
+                WriteResult("WINDOWS exception " + e);
             }
         }
 

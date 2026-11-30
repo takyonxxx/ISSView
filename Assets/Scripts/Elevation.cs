@@ -17,7 +17,7 @@ namespace IssView
     {
         public const string Url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/";
         public const int Size = 256;
-        const int MaxLoaded = 96;
+        const int MaxLoaded = 160;
 
         class Entry
         {
@@ -93,6 +93,63 @@ namespace IssView
             return 0;
         }
 
+        /// <summary>
+        /// Asks for all height tiles that hold the pixels gx0..gx1, gy0..gy1 of zoom z (global pixel numbers:
+        /// 256 per tile, x wraps around the globe). Returns 0 while one of them is still on its way, otherwise 2.
+        /// </summary>
+        public int RequestArea(int z, int gx0, int gy0, int gx1, int gy1)
+        {
+            int n = 1 << z, total = n * Size;
+            gy0 = Math.Max(0, Math.Min(total - 1, gy0));
+            gy1 = Math.Max(0, Math.Min(total - 1, gy1));
+            bool waiting = false;
+            float[] km;
+            for (int ty = gy0 / Size; ty <= gy1 / Size; ty++)
+                for (int tx = FloorDiv(gx0, Size); tx <= FloorDiv(gx1, Size); tx++)
+                    if (Request(z, ((tx % n) + n) % n, ty, out km) == 0) waiting = true;
+            return waiting ? 0 : 2;
+        }
+
+        /// <summary>The files RequestArea would need: (address, path) of each tile, for the editor capture.</summary>
+        public static void AreaFiles(int z, int gx0, int gy0, int gx1, int gy1, List<KeyValuePair<string, string>> into, HashSet<string> seen)
+        {
+            int n = 1 << z, total = n * Size;
+            gy0 = Math.Max(0, Math.Min(total - 1, gy0));
+            gy1 = Math.Max(0, Math.Min(total - 1, gy1));
+            for (int ty = gy0 / Size; ty <= gy1 / Size; ty++)
+                for (int tx = FloorDiv(gx0, Size); tx <= FloorDiv(gx1, Size); tx++)
+                {
+                    int x = ((tx % n) + n) % n;
+                    string path = FilePath(z, x, ty);
+                    if (seen.Add(path) && !File.Exists(path)) into.Add(new KeyValuePair<string, string>(Address(z, x, ty), path));
+                }
+        }
+
+        static int FloorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+        Entry _last;
+        long _lastKey = -1;
+
+        /// <summary>
+        /// Height (km) of one pixel of zoom z by its global pixel number; 0 if that tile is not loaded. Neighbouring
+        /// imagery tiles read their shared edge from the same pixels this way, so their edges fit exactly.
+        /// </summary>
+        public float Pixel(int z, int gx, int gy)
+        {
+            int n = 1 << z, total = n * Size;
+            gx = ((gx % total) + total) % total;
+            gy = gy < 0 ? 0 : gy >= total ? total - 1 : gy;
+            long key = Key(z, gx / Size, gy / Size);
+            if (key != _lastKey)
+            {
+                _lastKey = key;
+                if (!_map.TryGetValue(key, out _last)) _last = null;
+            }
+            Entry e = _last;
+            if (e == null || e.state != 2) return 0f;
+            return e.km[(gy % Size) * Size + (gx % Size)];
+        }
+
         /// <summary>Finishes downloads. Call once per frame.</summary>
         public void Pump()
         {
@@ -165,6 +222,7 @@ namespace IssView
             {
                 if (all[i].Value.state == 1) continue;
                 _map.Remove(all[i].Key);
+                _lastKey = -1;
                 drop--;
             }
         }
