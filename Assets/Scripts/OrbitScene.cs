@@ -103,6 +103,8 @@ namespace IssView
         /// that the Earth swings from below you to in front of you (78 degrees from 20 000 km up). This is that tilt.
         /// </summary>
         public Quaternion ViewTilt { get; private set; } = Quaternion.identity;
+        /// <summary>1 = the stars are fully visible, 0 = the daytime sky hides them (low in the atmosphere).</summary>
+        public float StarVisibility { get; private set; } = 1f;
         public double ViewTiltDeg { get; private set; }
         Quaternion _q = Quaternion.identity;
         double _gmst;
@@ -569,6 +571,7 @@ namespace IssView
             // Inside the lower atmosphere the daytime sky hides them.
             bool daySky = AlwaysDay || InSunlight;
             float starFade = daySky ? Mathf.Clamp01((float)(_heightKm - 12.0) / 60f) : 1f;
+            StarVisibility = starFade;
             _starMat.SetFloat("_Brightness", (InSunlight ? 1.2f : 1.8f) * starFade);
 
             _selectT += dt;

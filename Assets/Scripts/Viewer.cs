@@ -18,18 +18,24 @@ namespace IssView
     /// The app starts on the station's real orbit, at the next time it passes over Türkiye (so there is land to look at
     /// straight away); the panel shows how far ahead of real time that is. One button takes you to the station's real
     /// position right now (ISS mode); the sticks let you fly freely:
-    ///  - Right stick: fly over the Earth in the direction you are LOOKING. Forward / back moves along your view
-    ///    direction, left / right slides sideways. Speed grows with the push (cubic) and with your height.
+    ///  - Right stick: fly where you are LOOKING. Forward / back moves along your line of sight, in all three
+    ///    directions: look at a place on the ground and push forward to fly down towards it, look at the sky to climb.
+    ///    Left / right slides sideways without changing your height. Speed grows with the push (cubic) and with
+    ///    your height, so an approach slows down by itself. When you let go, you keep drifting at orbital speed in
+    ///    the direction you last flew in (forward or back); ISS mode puts you back on the station's own track.
     ///  - Left stick forward / back: climb / descend, from 100 000 km down to 1 km above the ground. From
     ///    1 500 km up the view tilts step by step so that the Earth comes in front of you as a globe. Below 150 km the
     ///    orbital motion slows down with your height and stops at the ground (the clock slows with it), so you can
     ///    hover; the right stick still moves you.
     ///  - Left stick left / right: turn by 30°.
-    ///  - A or X button: ISS mode (real position, real time).
-    ///  - B or Y button: lighting. The app starts with the whole Earth lit ("always day"); the button switches to the
+    ///  - A (right hand): ISS mode (real position, real time).
+    ///  - B (right hand): lighting. The app starts with the whole Earth lit ("always day"); the button switches to the
     ///    real day / night for the shown time and back.
+    ///  - X (left hand): names on / off (places on the Earth and stars / galaxies on the sky).
+    ///  - Y (left hand): far view. Jumps up to 20 000 km, where the Earth is a globe in front of you; pressing it
+    ///    again takes you back to the height you came from.
     /// No headset (editor / desktop): W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode,
-    /// N = lighting, hold the right mouse button to look around.
+    /// N = lighting, L = names, G = far view, hold the right mouse button to look around.
     /// Forward (+Z) is the direction the station is travelling in; the Earth scrolls towards you from ahead.
     /// </summary>
     public class Viewer : MonoBehaviour
@@ -45,10 +51,17 @@ namespace IssView
 
         readonly OrbitScene _scene = new OrbitScene();
         readonly PlaceLabels _places = new PlaceLabels();
+        readonly SkyLabels _sky = new SkyLabels();
         Transform _rig, _track;
         Camera _cam;
         float _yaw, _pitch = 25f, _hudT = 99f;
-        bool _snapArmed = true, _originSet, _buttonPrev, _lightPrev, _startDone;
+        bool _snapArmed = true, _originSet, _buttonPrev, _lightPrev, _namesPrev, _farPrev, _startDone;
+        bool _names = true;
+        // Direction of the motion that goes on while the sticks are at rest, in the viewer frame (x = to the right of
+        // the station's track, y = along it). (0, 1) is the station's own direction of travel.
+        Vector2 _driftDir = new Vector2(0f, 1f);
+        double _farReturnKm;                         // > 0 while in the far view: the height to go back to
+        const double FarViewKm = 20000.0;
         TextMesh _leftNames, _leftValues, _rightNames, _rightValues;
         Font _font;
         readonly StringBuilder _sb = new StringBuilder(256);
@@ -120,6 +133,7 @@ namespace IssView
 
             _scene.Build(transform);
             _places.Build(transform);
+            _sky.Build(transform);
             BuildHud();
         }
 
@@ -139,6 +153,8 @@ namespace IssView
         public void ResetToIss()
         {
             _startDone = true;                  // a manual reset wins over the start-up jump
+            _farReturnKm = 0.0;
+            _driftDir = new Vector2(0f, 1f);
             _scene.TimeOffsetSeconds = 0.0;
             _scene.AlongTrackKm = 0.0;
             _scene.CrossTrackKm = 0.0;
@@ -153,6 +169,7 @@ namespace IssView
             HoldOrbit();
             _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
             _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, 1f);
+            _sky.Update(_scene, _cam);
             UpdateHud();
         }
 
@@ -202,7 +219,7 @@ namespace IssView
             root.localRotation = Quaternion.identity;
             float h = HudRows * HudLine + 0.03f;
             Material back = new Material(Resources.Load<Shader>("IssView/Hud"));
-            back.color = new Color(0.05f, 0.20f, 0.52f, 0.55f);        // see-through blue, dark enough to read white text over bright land
+            back.color = new Color(0.10f, 0.11f, 0.12f, 0.30f);        // dark grey and very see-through: just enough to read white text over bright land
             back.renderQueue = 3000;
             GameObject bg = new GameObject("Back");
             bg.transform.SetParent(root, false);
@@ -222,7 +239,7 @@ namespace IssView
             BuildPanel(-1f, out _leftNames, out _leftValues);
             BuildPanel(1f, out _rightNames, out _rightValues);
             _leftNames.text = "MODE\nDATE (UTC)\nTIME (UTC)\nTIME (TR)\nLATITUDE\nLONGITUDE\nALTITUDE\nLIGHT";
-            _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\nA / X\nB / Y";
+            _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\nA  /  B\nX  /  Y";
         }
 
         static string F(double v, string format) { return v.ToString(format, Inv); }
@@ -264,12 +281,15 @@ namespace IssView
             double drift = DriftFactor;
             _sb.Append(F(s.OrbitalSpeedKmS * drift, "0.000")).Append(" km/s   ").Append(F(s.OrbitalSpeedKmS * drift * 3600.0, "0")).Append(" km/h\n");
             _sb.Append(F(s.GroundSpeedKmS * drift, "0.000")).Append(" km/s over ground\n");
-            _sb.Append(F(s.HeadingDeg, "0.0")).Append("°\n");
+            // Heading of your own motion: the track's heading turned by your direction relative to the track.
+            double hdg = (s.HeadingDeg + Math.Atan2(_driftDir.x, _driftDir.y) / Astro.Deg + 720.0) % 360.0;
+            _sb.Append(F(hdg, "0.0")).Append("°\n");
             _sb.Append(F(s.OrbitPeriodMinutes, "0.0")).Append(" min per orbit\n");
             _sb.Append(s.InSunlight ? "DAYLIGHT" : "ECLIPSE (Earth's shadow)").Append('\n');
             _sb.Append(s.IsRealPosition ? s.TleSource + ", " + F(s.TleAgeDays, "0.0") + " d old" : "SAMPLE ORBIT - not the real position").Append('\n');
-            _sb.Append(IssMode ? "you are at the station" : "press to return to the ISS").Append('\n');
-            _sb.Append(s.AlwaysDay ? "press for real day / night" : "press for always day");
+            // What each button does when pressed now.
+            _sb.Append(IssMode ? "at the ISS" : "to the ISS").Append("  /  ").Append(s.AlwaysDay ? "real night" : "always day").Append('\n');
+            _sb.Append(_names ? "names off" : "names on").Append("  /  ").Append(InFarView ? "back down" : "far view");
             string right = _sb.ToString();
             if (_rightValues.text != right) _rightValues.text = right;
         }
@@ -338,7 +358,7 @@ namespace IssView
             return v;
         }
 
-        /// <summary>primary = A / X, otherwise B / Y.</summary>
+        /// <summary>primary = A (right hand) / X (left hand), otherwise B / Y.</summary>
         static bool Button(XRNode node, bool primary)
         {
             bool down = false;
@@ -389,32 +409,69 @@ namespace IssView
         void Fly(float forward, float side, float climb, float dt)
         {
             double height = Math.Max(OrbitScene.MinAltitudeKm, _scene.HeightKm);
-            // The direction you look in, in the untilted frame (where +Y is straight up from the ground).
-            Vector3 look = Quaternion.Inverse(_scene.ViewTilt) * _cam.transform.forward;
-            look.y = 0f;
-            look = look.sqrMagnitude > 1e-4f ? look.normalized : Vector3.forward;
-            Vector3 right = new Vector3(look.z, 0f, -look.x);
+            // Your line of sight and your right-hand side in the untilted frame: +Y straight up from the ground,
+            // +Z along the track, +X to its right.
+            Quaternion untilt = Quaternion.Inverse(_scene.ViewTilt);
+            Vector3 look = (untilt * _cam.transform.forward).normalized;
+            Vector3 right = untilt * _cam.transform.right;
+            right.y = 0f;                                           // sliding sideways keeps your height
+            right = right.sqrMagnitude > 1e-4f ? right.normalized : Vector3.right;
             float f = forward * forward * forward, sd = side * side * side;
-            Vector3 move = look * f + right * sd;                   // world frame: +Z along the track, +X to its right
+            Vector3 move = look * f + right * sd;
+            // The motion at rest keeps the direction you last flew in with the stick forward or back (over the
+            // ground; looking straight down gives no direction, then the old one stays).
+            if (forward != 0f)
+            {
+                Vector2 h = new Vector2(look.x, look.z);
+                if (h.sqrMagnitude > 0.01f) _driftDir = h.normalized * Mathf.Sign(forward);
+            }
+            // The clock carries you along the station's track at orbital speed. Replace that by the same speed in
+            // your own direction: add the difference between the two.
+            double carry = _scene.GroundSpeedKmS * DriftFactor * dt;
+            _scene.AlongTrackKm += (_driftDir.y - 1f) * carry;
+            _scene.CrossTrackKm += _driftDir.x * carry;
             // Never slower than 0.15 km/s at full stick, so you can still move around near the ground.
             // Never faster than about a quarter of the way round the globe in three seconds.
             double speed = Math.Max(0.15, Math.Min(3500.0, MaxFlySpeedKmS * (height / 420.0)));
             _scene.AlongTrackKm += move.z * speed * dt;
             _scene.CrossTrackKm += move.x * speed * dt;
-            _scene.WarpRate = move.magnitude * speed / 7.66;
-            if (climb != 0f)
+            _scene.WarpRate = new Vector2(move.x, move.z).magnitude * speed / 7.66;
+            // The vertical part of the line of sight changes your height. The speed is proportional to the height,
+            // so flying down towards a place slows down as you get closer instead of hitting the ground.
+            double target = height + move.y * speed * dt;
+            if (climb != 0f) target *= Math.Exp(climb * 0.9 * dt);
+            target = Math.Max(OrbitScene.MinAltitudeKm, Math.Min(OrbitScene.MaxAltitudeKm, target));
+            if (target != height)
             {
-                double target = height * Math.Exp(climb * 0.9 * dt);
-                target = Math.Max(OrbitScene.MinAltitudeKm, Math.Min(OrbitScene.MaxAltitudeKm, target));
                 _scene.AltitudeOffsetKm += target - height;
+                if (Math.Abs(target - height) > 1e-9 && target < FarViewKm * 0.5) _farReturnKm = 0.0;
             }
+        }
+
+        bool InFarView { get { return _farReturnKm > 0.0; } }
+
+        /// <summary>Y button: up to the far view, or back to the height you came from.</summary>
+        void ToggleFarView()
+        {
+            double h = _scene.HeightKm, target;
+            if (InFarView)
+            {
+                target = _farReturnKm;
+                _farReturnKm = 0.0;
+            }
+            else
+            {
+                _farReturnKm = Math.Min(h, FarViewKm * 0.5);
+                target = FarViewKm;
+            }
+            _scene.AltitudeOffsetKm += target - h;
         }
 
         void Update()
         {
             if (_rig == null) return;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
-            bool reset, light;
+            bool reset, light, names = false, far = false;
             if (XrRunning())
             {
                 EnsureOrigin();
@@ -431,8 +488,10 @@ namespace IssView
                 }
                 else if (Mathf.Abs(ls.x) < 0.3f) _snapArmed = true;
                 Fly(Dead(rs.y, 0.2f), Dead(rs.x, 0.25f), lsTurn ? 0f : Dead(ls.y, 0.25f), dt);
-                reset = Button(XRNode.RightHand, true) || Button(XRNode.LeftHand, true);
-                light = Button(XRNode.RightHand, false) || Button(XRNode.LeftHand, false);
+                reset = Button(XRNode.RightHand, true);         // A
+                light = Button(XRNode.RightHand, false);        // B
+                names = Button(XRNode.LeftHand, true);          // X
+                far = Button(XRNode.LeftHand, false);           // Y
             }
             else
             {
@@ -457,6 +516,8 @@ namespace IssView
                     if (kb.qKey.isPressed) climb -= 1f;
                     reset = kb.rKey.isPressed || kb.spaceKey.isPressed;
                     light = kb.nKey.isPressed;
+                    names = kb.lKey.isPressed;
+                    far = kb.gKey.isPressed;
                 }
                 Fly(fwdIn, side, climb, dt);
                 _cam.transform.localPosition = Vector3.zero;
@@ -466,11 +527,21 @@ namespace IssView
             _buttonPrev = reset;
             if (light && !_lightPrev) _scene.AlwaysDay = !_scene.AlwaysDay;
             _lightPrev = light;
+            if (names && !_namesPrev)
+            {
+                _names = !_names;
+                _places.Visible = _names;
+                _sky.Visible = _names;
+            }
+            _namesPrev = names;
+            if (far && !_farPrev) ToggleFarView();
+            _farPrev = far;
 
             StartOverTurkiye();
             HoldOrbit();
             _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
             _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, dt);
+            _sky.Update(_scene, _cam);
             _hudT += dt;
             if (_hudT >= 0.1f)
             {

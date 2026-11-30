@@ -64,8 +64,12 @@ Shader "IssView/Earth"
                 // pale, almost white-blue haze right at the limb (it meets the glow drawn by the atmosphere shell).
                 float slant = 1.0 - saturate(dot(n, v));
                 float lit = 0.10 + 0.90 * day;
-                col = lerp(col, float3(0.50, 0.63, 0.86) * lit, slant * slant * 0.38);
-                col = lerp(col, float3(0.70, 0.86, 1.00) * lit, pow(slant, 6.0) * 0.90);
+                // The veil also needs air to look through: ground that is close (you are flying low) stays clear, and
+                // only what is a few hundred kilometres away, towards the horizon, fades. From orbit everything is
+                // further than that, so nothing changes there.
+                float air = smoothstep(20.0, 320.0, distance(_WorldSpaceCameraPos, i.wpos));
+                col = lerp(col, float3(0.50, 0.63, 0.86) * lit, slant * slant * 0.38 * air);
+                col = lerp(col, float3(0.70, 0.86, 1.00) * lit, pow(slant, 6.0) * 0.90 * air);
                 return fixed4(col, 1);
             }
             ENDCG

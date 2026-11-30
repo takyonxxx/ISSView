@@ -28,6 +28,9 @@ namespace IssView
             public int place = -1;
         }
 
+        /// <summary>False hides all place names.</summary>
+        public bool Visible = true;
+
         const int MaxLabels = 36;
         const float R = OrbitScene.R;
         static readonly float[] TierRangeKm = { 0f, 2600f, 1500f, 800f };      // at the station's height
@@ -207,7 +210,7 @@ namespace IssView
                 float dist = to.magnitude;
                 // Hide labels at or beyond the horizon (seen too flat to be useful).
                 // From far away the globe is too small for names: they would only pile up on it.
-                bool visible = heightKm < 5000.0 && Vector3.Dot(-to / dist, n) > 0.10f;
+                bool visible = Visible && heightKm < 5000.0 && Vector3.Dot(-to / dist, n) > 0.10f;
                 if (l.root.gameObject.activeSelf != visible) l.root.gameObject.SetActive(visible);
                 if (!visible) continue;
                 float size = dist * Mathf.Tan(TierSizeDeg[p.tier] * Mathf.Deg2Rad);

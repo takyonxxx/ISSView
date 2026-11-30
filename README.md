@@ -14,6 +14,7 @@ the Moon and the stars in their real directions.
 | Station position | A current TLE is downloaded (CelesTrak, with wheretheiss.at as a fallback; cached for 3 hours) and propagated (Kepler orbit plus the secular J2 drift). Checked against a live ISS position service: about 10 km off, which the station covers in 1.3 seconds. |
 | Earth | Esri World Imagery tiles on a sphere, level of detail by ground distance: zoom 8 below you, 7 / 6 / 5 towards the horizon, zoom 3 for the whole globe. Tiles are downloaded as you move, cached on disk and released behind you. |
 | Atmosphere | A thin bright line on the horizon fading through blue into black, computed per pixel from the height at which the view ray passes the Earth; a pale haze over the ground towards the limb; a faint green airglow band on the night side. |
+| Sky names | The 45 best known stars and 11 galaxies, clusters and nebulae (Andromeda, the Magellanic Clouds, the Pleiades, the Orion Nebula, the centre of the Milky Way ...) are labelled on the sky. Hidden where the Earth covers them. |
 | Place names | Cities, seas and landmarks are labelled on the globe as you pass over them (a hand-written list of about 250 places, with more detail over Türkiye). More names appear the lower you fly. |
 | Day and night | By default the whole Earth is lit. With real lighting the terminator follows the real direction of the Sun. |
 | Sun | A disc of the real angular size with a halo, in its real direction. It disappears behind the Earth when the station enters the Earth's shadow. |
@@ -32,19 +33,21 @@ where the station really is right now, the sticks let you fly freely.
 | Input | Action |
 |---|---|
 | Head | Look around |
-| Right stick | Fly over the Earth in the direction you are **looking**: forward / back along your view direction, left / right sideways. Faster the further you push and the higher you are. |
+| Right stick | Fly where you are **looking**: forward / back along your line of sight in all three directions (look at a place on the ground and push forward to fly down towards it, look at the sky to climb), left / right sideways at the same height. Faster the further you push and the higher you are, so an approach slows down by itself. When you let go, you keep drifting at orbital speed in the direction you last flew in (forward or back); ISS mode puts you back on the station's own track. |
 | Left stick forward / back | Climb / descend, from 100 000 km down to 1 km above the ground. From 1 500 km up the view tilts step by step so that the Earth comes in front of you as a globe (fully from 20 000 km); place names are hidden above 5 000 km. Below 150 km the orbital motion fades out and stops at the ground (the clock slows with it), so you can hover over a place; the right stick still moves you. |
 | Left stick left / right | Turn by 30° |
-| A or X button | ISS mode: the station's real position, in real time |
-| B or Y button | Lighting: always day (the default, the whole Earth is lit) / real day and night |
-| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, hold the right mouse button to look around |
+| A (right hand) | ISS mode: the station's real position, in real time |
+| B (right hand) | Lighting: always day (the default, the whole Earth is lit) / real day and night |
+| X (left hand) | Names on / off: place names on the Earth and star / galaxy names on the sky |
+| Y (left hand) | Far view: jump up to 20 000 km, where the Earth is a globe in front of you; press again to go back to the height you came from |
+| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around |
 
-Two telemetry panels (see-through blue) are fixed to the left and right of the view, a little above its centre:
+Two telemetry panels (see-through dark grey) are fixed to the left and right of the view, a little above its centre:
 
 - Left: mode (ISS LIVE / ISS ORBIT with the time offset / FREE FLIGHT), date and time in UTC, time in Türkiye (UTC+3),
   latitude, longitude, altitude, lighting mode.
 - Right: orbital speed, speed over the ground, heading, orbit period, daylight / eclipse, source and age of the orbit
-  data, and what the A / X and B / Y buttons do.
+  data, and what the A / B and X / Y buttons do when pressed now.
 
 In free flight the tiles follow your height: the higher you are, the coarser the zoom and the wider the area. While
 flying fast only the coarse tiles are requested, so the ground is blurry until you slow down.
@@ -69,6 +72,7 @@ To check the scene without a headset: **ISS View > Capture preview images** (`Lo
 | `Assets/Scripts/Viewer.cs` | Camera rig, head tracking, free-flight controls, telemetry panels |
 | `Assets/Scripts/OrbitScene.cs` | Station position, Earth tiles, Sun, Moon, stars |
 | `Assets/Scripts/Places.cs` | Place names and their labels |
+| `Assets/Scripts/SkyLabels.cs` | Names of bright stars, galaxies, clusters and nebulae on the sky |
 | `Assets/Scripts/Astro.cs` | Julian date, sidereal time, Sun and Moon formulas, TLE parsing and propagation |
 | `Assets/Resources/IssView/*.shader` | Earth, atmosphere, stars, Moon, Sun and panel shaders |
 | `Assets/Editor/ProjectSetup.cs` | Scene setup, Quest build, preview capture |
