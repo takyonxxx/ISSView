@@ -184,6 +184,12 @@ namespace IssView.EditorTools
                 Directory.CreateDirectory(Path.GetDirectoryName(OutputExe));
                 BuildReport report = BuildPipeline.BuildPlayer(opts);
                 BuildSummary s = report.summary;
+                // Unity copies the .exe unchanged from its own files (the program itself is in the _Data folder), so
+                // its date would stay that of the first build: stamp it, so that the file shows when it was last built.
+                if (s.result == BuildResult.Succeeded && File.Exists(OutputExe))
+                {
+                    try { File.SetLastWriteTime(OutputExe, DateTime.Now); } catch (Exception) { }
+                }
                 WriteResult("WINDOWS result=" + s.result + " errors=" + s.totalErrors + " warnings=" + s.totalWarnings
                     + " bytes=" + s.totalSize + " out=" + s.outputPath + " | XR: " + xr);
             }

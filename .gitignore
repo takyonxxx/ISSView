@@ -52,3 +52,7 @@ desktop.ini
 # Meta files of empty folders Unity left behind while the XR settings were rebuilt
 /Assets/XR 1.meta
 /Assets/XR/Settings 1.meta
+
+# Cesium ion access token (personal; read at run time for the Google 3D tiles)
+/Assets/Resources/IssView/ion_token.txt
+/Assets/Resources/IssView/ion_token.txt.meta

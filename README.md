@@ -4,6 +4,14 @@ A VR view of the Earth from the International Space Station, for Meta Quest 2 / 
 its current real position and travel along its orbit at its real speed, with the Earth scrolling below and the Sun,
 the Moon and the stars in their real directions.
 
+| From orbit | Monument Valley, close to the ground |
+|---|---|
+| ![The Earth from the station's orbit: the Black Sea, Anatolia and the Caucasus, with place names and the two telemetry panels](Docs/screenshots/orbit.jpg) | ![Monument Valley from 100 m above the ground: the Mittens and Merrick Butte in Google's 3D tiles](Docs/screenshots/monument-valley.jpg) |
+
+Left: the station's orbit over the Black Sea, the scene's own Earth (Esri imagery on real relief). Right: below 30 km
+the ground is Google's Photorealistic 3D Tiles; a wider view of the same place is in
+[`Docs/screenshots/monument-valley-above.jpg`](Docs/screenshots/monument-valley-above.jpg).
+
 - Unity **6000.6.11f1**, Universal Render Pipeline (URP), OpenXR, Input System.
 - The scene file is empty; everything is built at run time by `Assets/Scripts/Viewer.cs`.
 
@@ -25,6 +33,20 @@ the Moon and the stars in their real directions.
 Scale: 1 unit = 1 km (Earth radius 6371 units, the surface about 420 units below). Angular sizes and speeds are real.
 Forward (+Z) is the direction the station is travelling in, up (+Y) is the zenith.
 
+## Google 3D ground (close to the ground)
+
+Below 30 km above the ground the Earth is drawn with Google's Photorealistic 3D Tiles, streamed through Cesium ion by
+the Cesium for Unity package: a 3D model made from photographs taken from all sides, so cliffs and buildings have
+their real faces and shapes. Higher up (from 36 km) the scene's own Earth is used again. See `Assets/Scripts/GoogleTiles.cs`.
+
+- It needs a Cesium ion access token in `Assets/Resources/IssView/ion_token.txt` (not in the repository; the token ends
+  up inside the built program). Without it the scene's own tiles are used everywhere.
+- The Google tiles take a few seconds to load when you come down; the scene's own tiles stay until then. The left
+  panel shows the state (`3D: off / loading 40% / on`).
+- With the Google ground you can go down to 60 m above it (250 m otherwise), flying slows down near the ground, and
+  the tiles get the scene's day / night lighting and haze (`Resources/IssView/GoogleTile.shader`).
+- On the desktop everything the program logs is also written to `IssView_log.txt` next to the program.
+
 ## Controls
 
 The app starts on the station's real orbit at the **next time it passes over Türkiye**, so there is land to look at
@@ -35,14 +57,14 @@ where the station really is right now, the sticks let you fly freely.
 |---|---|
 | Head | Look around |
 | Right stick | Fly where you are **looking**: forward / back along your line of sight in all three directions (look at a place on the ground and push forward to fly down towards it, look at the sky to climb), left / right sideways at the same height. Faster the further you push and the higher you are, so an approach slows down by itself. When you let go, you keep drifting at orbital speed in the direction you last flew in (forward or back); ISS mode puts you back on the station's own track. |
-| Left stick forward / back | Climb / descend, from 100 000 km down to 1 km above the ground. From 1 500 km up the view tilts step by step so that the Earth comes in front of you as a globe (fully from 20 000 km); place names are hidden above 5 000 km. Below 150 km the orbital motion fades out and stops at the ground (the clock slows with it), so you can hover over a place; the right stick still moves you. |
+| Left stick forward / back | Climb / descend, from 100 000 km down to 250 m above the ground (60 m with the Google 3D ground). From 1 500 km up the view tilts step by step so that the Earth comes in front of you as a globe (fully from 20 000 km); place names are hidden above 5 000 km. Below 150 km the orbital motion fades out and stops at the ground (the clock slows with it), so you can hover over a place; the right stick still moves you. |
 | Left stick left / right | Turn by 30° |
 | A (right hand) | ISS mode: the station's real position, in real time, facing the way it travels (a turned view is set straight again) |
 | B (right hand) | Lighting: always day (the default, the whole Earth is lit) / real day and night |
 | X (left hand) | Names on / off: place names on the Earth and star / galaxy names on the sky |
 | Right stick, pressed | Fly to the name you are looking at (the small dot in the middle of the view): you arrive 8 km above it (a place with a view of its own, like Monument Valley, is approached from that side: 500 m up, 4 km away, looking at its three buttes) |
 | Y (left hand) | Far view: jump up to 20 000 km, where the Earth is a globe in front of you; press again to go back to the height you came from |
-| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at (like W / S, this also sets the direction you keep drifting in), Tab = "go to" box (type a part of a name, arrows + Enter), F = fly to the name under the mouse pointer, drag with the left mouse button = slide the ground like a map |
+| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at (like W / S, this also sets the direction you keep drifting in), Tab = "go to" box (type a part of a name, arrows + Enter; the last row searches the whole world with OpenStreetMap's place search), F12 = screenshot (into `Screenshots` next to the program), F = fly to the name under the mouse pointer, drag with the left mouse button = slide the ground like a map |
 
 Two telemetry panels (see-through dark grey) are fixed to the left and right of the view, a little above its centre (in the Windows version: in the top left and top right corners of the window):
 

@@ -71,6 +71,12 @@ namespace IssView
         int _stamp, _downloading, _ready, _failed;
         readonly Elevation _dem = new Elevation();
         readonly NightLights _night = new NightLights();
+        readonly GoogleTiles _google = new GoogleTiles();
+        GameObject _base;
+        double _ownGroundKm;
+        /// <summary>True while the ground is drawn with Google's 3D tiles (close to the ground, see GoogleTiles).</summary>
+        public bool GoogleGround { get { return _google.Covering; } }
+        public string GoogleStatus { get { return _google.Status; } }
         V3d _orbitUp = new V3d(0, 0, 1), _orbitFwd = new V3d(1, 0, 0);
         int _finest = 8;
 
@@ -78,6 +84,8 @@ namespace IssView
         const int DemShift = 4, DemGrid = 16, DemMinZoom = 5;
         /// <summary>You cannot fly lower than this above the real ground.</summary>
         public const double GroundClearanceKm = 0.25;
+        /// <summary>... and this with Google's 3D tiles, whose ground can be looked at from close by.</summary>
+        public const double GoogleClearanceKm = 0.06;
         /// <summary>Height of the ground below you above sea level (km), as far as height data is loaded.</summary>
         public double GroundHeightKm { get; private set; }
         float _selectT = 99f;
@@ -114,7 +122,12 @@ namespace IssView
         public double WarpRate;
 
         /// <summary>Lowest and highest height above the (spherical) ground you can fly at.</summary>
-        public const double MinAltitudeKm = 1.0, MaxAltitudeKm = 100000.0;
+        public const double MinAltitudeKm = 0.0, MaxAltitudeKm = 100000.0;
+        /// <summary>
+        /// How far the ground is holding you up at the moment (km): the height you asked for is this much lower than
+        /// the lowest you may be above the ground here. 0 when you are free of the ground.
+        /// </summary>
+        public double GroundLiftKm { get; private set; }
 
         /// <summary>
         /// High up the Earth is no longer "the ground below" but a globe: from 1 500 km the whole scene is tilted so
@@ -375,7 +388,8 @@ namespace IssView
             baseMat.renderQueue = 1101 + FinestZoom;
             // "Zoom 0": behind every tile, also the coarsest ones (their flat patches sag a little below this sphere).
             baseMat.SetFloat("_Zoom", 0f);
-            MeshObject(_earth, "Base", SphereMesh(R, 192, 96, false), baseMat);
+            _base = MeshObject(_earth, "Base", SphereMesh(R, 192, 96, false), baseMat);
+            _google.Build(_root);
             Material atmoMat = new Material(atmoShader);
             atmoMat.renderQueue = 1200;
             // The shell only has to enclose the glow (it is computed per pixel from the height of the view ray).
@@ -523,11 +537,18 @@ namespace IssView
             V3d r = Astro.EciToEcef(rEci, gmst), r2 = Astro.EciToEcef(rEci2, Astro.GmstD(d2000 + step));
             V3d vRel = r2 - r;                                   // velocity relative to the ground (km/s)
             OrbitalSpeedKmS = (rEci2 - rEci).Length;
-            V3d up = r.Normalized;
+            // The Earth is drawn as a sphere on which every place lies at its map (geodetic) latitude. The station is
+            // put on that sphere where the map has the point below it - at its geodetic latitude and longitude - and
+            // at its height above the ellipsoid. (Its direction from the Earth's centre is up to 0.19 degrees, 21 km,
+            // off that: taken as it is, the ground below you would be the wrong one.)
+            double glat, glon, galt;
+            Astro.Geodetic(r, out glat, out glon, out galt);
+            V3d up = Astro.DirFromLatLon(glat, glon);
             V3d vHor = vRel - up * V3d.Dot(vRel, up);
             // Speed of the point below the station over the ground (the horizontal speed, scaled down to the surface).
-            GroundSpeedKmS = vHor.Length * 6371.0 / r.Length;
+            GroundSpeedKmS = vHor.Length * 6371.0 / (6371.0 + galt);
             V3d fwd = vHor.Normalized;
+            r = up * (6371.0 + galt);
             OrbitPeriodMinutes = 2.0 * Math.PI / tle.n / 60.0;
             TleAgeDays = Astro.JulianDate(utc) - tle.epochJd;
             // Free flight: step sideways off the orbit and change height. "Right" of the direction of travel is
@@ -548,19 +569,24 @@ namespace IssView
                 r = up * rLen;
             }
             // Real ground: stay above it (this lifts you over a mountain you fly into and lets you down behind it).
-            GroundHeightKm = _dem.HeightKm(up);
-            if (rLen < 6371.0 + GroundHeightKm + GroundClearanceKm)
+            // (With Google's 3D ground: the height of the model itself below you, as read in the last frame.)
+            _ownGroundKm = _dem.HeightKm(up);
+            GroundHeightKm = _google.Covering && _google.HasGround ? _google.GroundKm : _ownGroundKm;
+            double clearance = _google.Covering ? GoogleClearanceKm : GroundClearanceKm;
+            GroundLiftKm = 0.0;
+            if (rLen < 6371.0 + GroundHeightKm + clearance)
             {
-                rLen = 6371.0 + GroundHeightKm + GroundClearanceKm;
+                GroundLiftKm = 6371.0 + GroundHeightKm + clearance - rLen;
+                rLen = 6371.0 + GroundHeightKm + clearance;
                 r = up * rLen;
             }
             _up = up;
             _heightKm = rLen - 6371.0;
-            double lat, lon, alt;
-            Astro.Geodetic(r, out lat, out lon, out alt);
+            // On the scene's sphere (see above) the direction "up" is the map position itself.
+            double lat = Math.Asin(Math.Max(-1.0, Math.Min(1.0, up.z))) / Astro.Deg, lon = Math.Atan2(up.y, up.x) / Astro.Deg;
             LatitudeDeg = lat;
             LongitudeDeg = lon;
-            AltitudeKm = alt;
+            AltitudeKm = _heightKm;
             V3d east = new V3d(-Math.Sin(lon * Astro.Deg), Math.Cos(lon * Astro.Deg), 0);
             V3d north = V3d.Cross(up, east);
             double heading = Math.Atan2(V3d.Dot(fwd, east), V3d.Dot(fwd, north)) / Astro.Deg;
@@ -643,6 +669,11 @@ namespace IssView
             }
             PumpTiles();
             PumpNight();
+            // Close to the ground Google's 3D tiles take the place of the scene's own tiles and of the sea level sphere.
+            _google.Update(LatitudeDeg, LongitudeDeg, _heightKm, _heightKm - GroundHeightKm, _ownGroundKm, HeadingDeg, ViewTiltDeg > 0.01);
+            bool own = !_google.Covering;
+            if (_tileRoot.gameObject.activeSelf != own) _tileRoot.gameObject.SetActive(own);
+            if (_base != null && _base.activeSelf != own) _base.SetActive(own);
         }
 
         /// <summary>
@@ -718,6 +749,19 @@ namespace IssView
         {
             latDeg = lonDeg = groundKm = 0.0;
             if (worldDir.sqrMagnitude < 1e-12f) return false;
+            // With Google's 3D ground: the point of the model itself that the line of sight meets.
+            Vector3 gp;
+            if (_google.Raycast(worldDir, out gp))
+            {
+                V3d u = _viewUp, f = _viewFwd;
+                V3d rgt = new V3d(u.z * f.y - u.y * f.z, u.x * f.z - u.z * f.x, u.y * f.x - u.x * f.y);    // right of the direction of travel
+                V3d pe = _viewPos + rgt * gp.x + u * gp.y + f * gp.z;
+                double len = pe.Length;
+                latDeg = Math.Asin(Math.Max(-1.0, Math.Min(1.0, pe.z / len))) / Astro.Deg;
+                lonDeg = Math.Atan2(pe.y, pe.x) / Astro.Deg;
+                groundKm = len - 6371.0;
+                return true;
+            }
             // World axes -> viewer frame without the view tilt -> Earth-fixed axes (the inverse of PlaceTiles).
             double a = ViewTiltDeg * Astro.Deg, ca = Math.Cos(a), sa = Math.Sin(a);
             double x = worldDir.x, y = worldDir.y * ca - worldDir.z * sa, z = worldDir.y * sa + worldDir.z * ca;
@@ -830,7 +874,18 @@ namespace IssView
             int finest = Mathf.Clamp(9 - Mathf.RoundToInt((float)Math.Log(aboveGround / 420.0, 2.0)), BaseZoom + 2, FinestZoom);
             // While flying fast only coarse tiles are requested, finer ones could not arrive in time anyway.
             if (Math.Abs(WarpRate) > 15.0) finest = Math.Min(finest, 5);
+            // While Google's 3D tiles are shown the scene's own tiles are hidden: only the coarser ones are kept up
+            // (they are what you see first when you climb out again); the fine ones would be downloaded for nothing.
+            if (_google.Covering) finest = Math.Min(finest, 11);
             _finest = finest;
+            // The height data around you is asked for by itself (normally it comes with the tiles): the limit above
+            // the ground, the labels and the height under the pointer need it also when no fine tiles are loaded.
+            for (int ze = 9; ze <= Elevation.MaxZoom; ze += 2)
+            {
+                int ne = 1 << ze;
+                int px = (int)Math.Floor((lon + 180.0) / 360.0 * ne * Elevation.Size), py = (int)Math.Floor(LatToYFrac(lat) * ne * Elevation.Size);
+                _dem.RequestArea(ze, px - 300, py - 300, px + 300, py + 300);
+            }
             double horizonKm = 6371.0 * Math.Acos(6371.0 / (6371.0 + Math.Max(0.5, _heightKm)));
             for (int z = BaseZoom; z <= FinestZoom; z++)
             {

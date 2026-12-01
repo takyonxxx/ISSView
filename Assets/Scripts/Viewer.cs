@@ -95,8 +95,67 @@ namespace IssView
             get { return _scene.AlongTrackKm == 0.0 && _scene.CrossTrackKm == 0.0 && _scene.AltitudeOffsetKm == 0.0; }
         }
 
+        // Desktop: everything written to Unity's log (this app's own lines and those of the packages it uses) is also
+        // written to IssView_log.txt next to the program, where it is easy to find.
+        System.IO.StreamWriter _log;
+        int _logLines;
+
+        void LogLine(string text, string stack, LogType type)
+        {
+            if (_log == null || _logLines > 3000) return;
+            _logLines++;
+            try
+            {
+                _log.WriteLine(DateTime.Now.ToString("HH:mm:ss") + " [" + type + "] " + text);
+                if (type == LogType.Exception || type == LogType.Error) _log.WriteLine(stack);
+                _log.Flush();
+            }
+            catch (Exception) { }
+        }
+
+        void TakeScreenshot()
+        {
+            try
+            {
+                string dir = Application.isEditor ? "Logs/Screenshots" : System.IO.Path.Combine(Application.dataPath, "../Screenshots");
+                System.IO.Directory.CreateDirectory(dir);
+                string path = System.IO.Path.Combine(dir, "IssView_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png");
+                ScreenCapture.CaptureScreenshot(System.IO.Path.GetFullPath(path));
+                Debug.Log("ISS View: screenshot " + path);
+            }
+            catch (Exception e) { Debug.LogWarning("ISS View: the screenshot could not be saved: " + e.Message); }
+        }
+
+        void OpenLog()
+        {
+            if (!Application.isPlaying || Application.isMobilePlatform || _log != null) return;
+            try
+            {
+                string dir = Application.isEditor ? "Logs" : System.IO.Path.Combine(Application.dataPath, "..");
+                _log = new System.IO.StreamWriter(System.IO.Path.Combine(dir, "IssView_log.txt"), false);
+                Application.logMessageReceived += LogLine;
+                // When this copy was built: the date of the program's own code file.
+                string built = "";
+                try
+                {
+                    string dll = System.IO.Path.Combine(Application.dataPath, "Managed/Assembly-CSharp.dll");
+                    if (System.IO.File.Exists(dll)) built = ", built " + System.IO.File.GetLastWriteTime(dll).ToString("yyyy-MM-dd HH:mm");
+                }
+                catch (Exception) { }
+                Debug.Log("ISS View: started, Unity " + Application.unityVersion + ", " + SystemInfo.graphicsDeviceType + built + ".");
+            }
+            catch (Exception) { _log = null; }
+        }
+
+        void OnDestroy()
+        {
+            Application.logMessageReceived -= LogLine;
+            if (_log != null) { try { _log.Dispose(); } catch (Exception) { } _log = null; }
+        }
+
         void Awake()
         {
+            OpenLog();
             if (Application.isPlaying) Build();
         }
 
@@ -255,13 +314,14 @@ namespace IssView
                 const float margin = 0.03f;
                 float h = HudRows * HudLine + 0.03f;
                 float halfH = HudDistance * Mathf.Tan(_cam.fieldOfView * 0.5f * Mathf.Deg2Rad), halfW = halfH * _cam.aspect;
-                x = Mathf.Max(HudW * 0.5f + 0.01f, halfW - HudW * 0.5f - margin);
+                x = Mathf.Max(_hudWidth * 0.5f + 0.01f, halfW - _hudWidth * 0.5f - margin);
                 y = halfH - h * 0.5f - margin;
             }
+            else x = HudX + (_hudWidth - HudW) * 0.5f;     // headset: the panels grow outwards, the gap between them stays
             _hudLeft.localPosition = new Vector3(-x, y, HudDistance);
             _hudRight.localPosition = new Vector3(x, y, HudDistance);
             // The name labels stay out of the panels (see HudMask).
-            HudMask.Set(_cam.transform, x, y, HudDistance, HudW * 0.5f, (HudRows * HudLine + 0.03f) * 0.5f);
+            HudMask.Set(_cam.transform, x, y, HudDistance, _hudWidth * 0.5f, (HudRows * HudLine + 0.03f) * 0.5f);
         }
 
         /// <summary>One panel fixed to the head; returns its two text columns. PlaceHud puts it in its place.</summary>
@@ -274,7 +334,7 @@ namespace IssView
             if (side < 0f) _hudLeft = root; else _hudRight = root;
             float h = HudRows * HudLine + 0.03f;
             Material back = new Material(Resources.Load<Shader>("IssView/Hud"));
-            back.color = new Color(0.10f, 0.11f, 0.12f, 0.30f);        // dark grey and very see-through: just enough to read white text over bright land
+            back.color = new Color(0.035f, 0.04f, 0.05f, 0.74f);       // nearly black, still see-through: white text reads on it over sky and bright land alike
             back.renderQueue = 3000;
             GameObject bg = new GameObject("Back");
             bg.transform.SetParent(root, false);
@@ -285,8 +345,33 @@ namespace IssView
             mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             mr.receiveShadows = false;
             float left = -HudW * 0.5f + 0.018f, top = h * 0.5f - 0.014f;
-            names = HudText3D(root, new Vector3(left, top, -0.002f), new Color(0.60f, 0.78f, 1f));
-            values = HudText3D(root, new Vector3(left + HudValueX, top, -0.002f), Color.white);
+            names = HudText3D(root, new Vector3(left, top, -0.002f), new Color(0.50f, 0.72f, 0.98f));
+            values = HudText3D(root, new Vector3(left + HudValueX, top, -0.002f), new Color(0.95f, 0.97f, 1f));
+            if (side < 0f) _backLeft = bg.transform; else _backRight = bg.transform;
+        }
+
+        // Both panels are as wide as the longest row of text needs (never narrower than HudW): no text runs out of
+        // its panel. The width only ever grows, in steps, so the panels do not twitch as the figures change.
+        float _hudWidth = HudW;
+        Transform _backLeft, _backRight;
+
+        void FitHud()
+        {
+            if (_leftValues == null || _rightValues == null || _backLeft == null || _backRight == null) return;
+            float text = Mathf.Max(_leftValues.GetComponent<Renderer>().localBounds.size.x, _rightValues.GetComponent<Renderer>().localBounds.size.x);
+            float need = Mathf.Min(1.2f, Mathf.Ceil((0.018f + HudValueX + text + 0.024f) / 0.04f) * 0.04f);
+            if (need <= _hudWidth + 1e-4f) return;
+            _hudWidth = need;
+            float left = -_hudWidth * 0.5f + 0.018f;
+            TextMesh[] names = { _leftNames, _rightNames }, values = { _leftValues, _rightValues };
+            Transform[] backs = { _backLeft, _backRight };
+            for (int i = 0; i < 2; i++)
+            {
+                backs[i].localScale = new Vector3(_hudWidth / HudW, 1f, 1f);
+                Vector3 p = names[i].transform.localPosition;
+                names[i].transform.localPosition = new Vector3(left, p.y, p.z);
+                values[i].transform.localPosition = new Vector3(left + HudValueX, p.y, p.z);
+            }
         }
 
         void BuildHud()
@@ -364,7 +449,19 @@ namespace IssView
         public void GoToPlace(int place)
         {
             if (place < 0) return;
-            V3d dir = _places.DirOf(place);
+            float brg, up, back;
+            bool view = _places.ViewOf(place, out brg, out up, out back);
+            GoToPoint(_places.DirOf(place), view, brg, up, back);
+        }
+
+        /// <summary>Free flight to any point of the globe (latitude and longitude in degrees), see GoToPlace.</summary>
+        public void GoToLatLon(double latDeg, double lonDeg)
+        {
+            GoToPoint(Astro.DirFromLatLon(latDeg, lonDeg), false, 0f, 0f, 0f);
+        }
+
+        void GoToPoint(V3d dir, bool view, float brg, float up, float back)
+        {
             bool xr = XrRunning();
             _startDone = true;
             _farReturnKm = 0.0;
@@ -373,8 +470,7 @@ namespace IssView
             _scene.WarpRate = 0.0;
             if (_rig != null) _rig.localRotation = Quaternion.identity;
             _yaw = 0f;
-            float brg, up, back;
-            if (_places.ViewOf(place, out brg, out up, out back))
+            if (view)
             {
                 // The point "back" km from the place, on the side you come from (opposite to the bearing).
                 double lon = Math.Atan2(dir.y, dir.x), b = brg * Astro.Deg, d = back / 6371.0;
@@ -422,22 +518,80 @@ namespace IssView
         }
 
         // Desktop: Tab opens a small "go to" box; you type a part of a name and choose with the arrow keys and Enter.
+        // The names come from the scene's own list (the places that have labels) as you type. The last row of the
+        // list searches the whole world instead: it asks OpenStreetMap's place search (Nominatim) for what you typed
+        // - once, when you choose that row, not while you type (the service asks for at most one request a second) -
+        // and lists what it finds.
         bool _gotoOpen, _textHooked, _stickPrev;
         string _gotoText = "";
         int _gotoSel;
         readonly List<int> _gotoHits = new List<int>(12);
 
+        [Serializable]
+        class FoundPlace { public string display_name = "", lat = "", lon = ""; }
+        [Serializable]
+        class FoundPlaces { public List<FoundPlace> items = new List<FoundPlace>(); }
+
+        readonly List<FoundPlace> _gotoFound = new List<FoundPlace>(8);
+        bool _gotoOnline;                           // the list shows what the world search found
+        string _gotoNote = "";
+        UnityEngine.Networking.UnityWebRequest _gotoReq;
+
+        int GotoCount { get { return _gotoOnline ? _gotoFound.Count : _gotoHits.Count + (_gotoText.Trim().Length >= 2 ? 1 : 0); } }
+
+        void GotoTyped()
+        {
+            _gotoSel = 0;
+            _gotoOnline = false;
+            _gotoNote = "";
+            _places.Find(_gotoText, _gotoHits, 8);
+        }
+
         void OnTextInput(char c)
         {
-            if (!_gotoOpen || c < ' ' || c == 127 || _gotoText.Length >= 30) return;
+            if (!_gotoOpen || c < ' ' || c == 127 || _gotoText.Length >= 40) return;
             _gotoText += c;
+            GotoTyped();
+        }
+
+        void GotoSearchWorld()
+        {
+            if (_gotoReq != null) return;
+            string url = "https://nominatim.openstreetmap.org/search?format=json&limit=8&accept-language=tr,en&q="
+                         + UnityEngine.Networking.UnityWebRequest.EscapeURL(_gotoText.Trim());
+            _gotoReq = UnityEngine.Networking.UnityWebRequest.Get(url);
+            _gotoReq.SetRequestHeader("User-Agent", "IssView/1.0 (personal desktop app)");
+            _gotoReq.timeout = 15;
+            _gotoReq.SendWebRequest();
+            _gotoNote = "searching ...";
+        }
+
+        void GotoSearchDone()
+        {
+            if (_gotoReq == null || !_gotoReq.isDone) return;
+            bool ok = _gotoReq.result == UnityEngine.Networking.UnityWebRequest.Result.Success;
+            string json = ok ? _gotoReq.downloadHandler.text : null;
+            _gotoReq.Dispose();
+            _gotoReq = null;
+            _gotoFound.Clear();
+            if (ok)
+            {
+                try
+                {
+                    FoundPlaces f = JsonUtility.FromJson<FoundPlaces>("{\"items\":" + json + "}");
+                    if (f != null && f.items != null) _gotoFound.AddRange(f.items);
+                }
+                catch (Exception) { ok = false; }
+            }
+            _gotoOnline = true;
             _gotoSel = 0;
-            _places.Find(_gotoText, _gotoHits, 10);
+            _gotoNote = !ok ? "the search did not answer (no connection?)" : _gotoFound.Count == 0 ? "nothing found" : "";
         }
 
         /// <summary>The keys of the "go to" box. Returns true while the box is open (the flight keys are then off).</summary>
         bool GoToKeys(Keyboard kb)
         {
+            GotoSearchDone();
             if (kb == null) return false;
             if (!_textHooked)
             {
@@ -448,8 +602,8 @@ namespace IssView
             {
                 _gotoOpen = !_gotoOpen;
                 _gotoText = "";
-                _gotoSel = 0;
                 _gotoHits.Clear();
+                GotoTyped();
                 return _gotoOpen;
             }
             if (!_gotoOpen) return false;
@@ -457,15 +611,28 @@ namespace IssView
             else if (kb.backspaceKey.wasPressedThisFrame && _gotoText.Length > 0)
             {
                 _gotoText = _gotoText.Substring(0, _gotoText.Length - 1);
-                _gotoSel = 0;
-                _places.Find(_gotoText, _gotoHits, 10);
+                GotoTyped();
             }
-            else if (kb.downArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Min(_gotoSel + 1, Mathf.Max(0, _gotoHits.Count - 1));
+            else if (kb.downArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Min(_gotoSel + 1, Mathf.Max(0, GotoCount - 1));
             else if (kb.upArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Max(0, _gotoSel - 1);
-            else if ((kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) && _gotoSel < _gotoHits.Count)
+            else if ((kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) && _gotoSel < GotoCount)
             {
-                GoToPlace(_gotoHits[_gotoSel]);
-                _gotoOpen = false;
+                if (_gotoOnline)
+                {
+                    double la, lo;
+                    FoundPlace f = _gotoFound[_gotoSel];
+                    if (double.TryParse(f.lat, NumberStyles.Float, Inv, out la) && double.TryParse(f.lon, NumberStyles.Float, Inv, out lo))
+                    {
+                        GoToLatLon(la, lo);
+                        _gotoOpen = false;
+                    }
+                }
+                else if (_gotoSel < _gotoHits.Count)
+                {
+                    GoToPlace(_gotoHits[_gotoSel]);
+                    _gotoOpen = false;
+                }
+                else GotoSearchWorld();
             }
             return true;
         }
@@ -474,7 +641,7 @@ namespace IssView
         TextMesh _gotoLabel;
         string _gotoShown;
         const int GotoRows = 14;
-        const float GotoW = 0.62f;
+        const float GotoW = 0.74f;
 
         /// <summary>
         /// The "go to" box: a panel in the middle of the view, made like the telemetry panels (a see-through dark
@@ -510,10 +677,33 @@ namespace IssView
             if (!_gotoOpen) return;
             _sb.Length = 0;
             _sb.Append("GO TO:   ").Append(_gotoText).Append("_\n\n");
-            if (_gotoHits.Count == 0) _sb.Append(_gotoText.Length == 0 ? "type a part of a name (efes, petra, ankara ...)" : "no such name").Append('\n');
-            for (int i = 0; i < _gotoHits.Count; i++)
-                _sb.Append(i == _gotoSel ? ">  " : "    ").Append(_places.NameOf(_gotoHits[i])).Append('\n');
-            for (int i = Mathf.Max(1, _gotoHits.Count); i < 10; i++) _sb.Append('\n');
+            int rows = 0;
+            if (_gotoOnline)
+            {
+                for (int i = 0; i < _gotoFound.Count; i++, rows++)
+                {
+                    string n = _gotoFound[i].display_name ?? "";
+                    if (n.Length > 46) n = n.Substring(0, 45) + "...";
+                    _sb.Append(i == _gotoSel ? ">  " : "    ").Append(n).Append('\n');
+                }
+            }
+            else
+            {
+                for (int i = 0; i < _gotoHits.Count; i++, rows++)
+                    _sb.Append(i == _gotoSel ? ">  " : "    ").Append(_places.NameOf(_gotoHits[i])).Append('\n');
+                if (_gotoText.Trim().Length >= 2)
+                {
+                    _sb.Append(_gotoSel == _gotoHits.Count ? ">  " : "    ").Append("search the whole world for \"").Append(_gotoText.Trim()).Append("\"\n");
+                    rows++;
+                }
+                else if (_gotoHits.Count == 0)
+                {
+                    _sb.Append("type a name (efes, petra, bilecik ...)\n");
+                    rows++;
+                }
+            }
+            if (_gotoNote.Length > 0) { _sb.Append(_gotoNote).Append('\n'); rows++; }
+            for (int i = rows; i < 10; i++) _sb.Append('\n');
             _sb.Append("\nUP / DOWN: choose     ENTER: go     ESC: close");
             string text = _sb.ToString();
             if (text != _gotoShown)
@@ -542,7 +732,10 @@ namespace IssView
             double k = Math.Max(0.0, Math.Min(1.0, (s.HeightKm - 50.0) / 250.0));
             double alt = s.HeightKm + (s.AltitudeKm - s.HeightKm) * k;
             _sb.Append(F(alt, alt < 100.0 ? "0.00" : "0.0")).Append(" km\n");
-            _sb.Append(s.AlwaysDay ? "ALWAYS DAY" : "REAL DAY / NIGHT").Append('\n');
+            _sb.Append(s.AlwaysDay ? "ALWAYS DAY" : "REAL DAY / NIGHT").Append("   3D: ").Append(s.GoogleStatus);
+            // The 3D ground is Google's: say so (in the headset Cesium's own credit line cannot be seen).
+            if (s.GoogleGround) _sb.Append(" (Google)");
+            _sb.Append('\n');
             // Last row: the ground you point at - under the mouse pointer on the desktop, in the middle of your view
             // (the small dot) in the headset: that very spot's latitude, longitude and height above sea level, found
             // along the line of sight - not the values of the point below you.
@@ -567,13 +760,15 @@ namespace IssView
             _sb.Append(F(hdg, "0.0")).Append("°\n");
             _sb.Append(F(s.OrbitPeriodMinutes, "0.0")).Append(" min per orbit\n");
             _sb.Append(s.InSunlight ? "DAYLIGHT" : "ECLIPSE (Earth's shadow)").Append('\n');
-            _sb.Append(s.IsRealPosition ? s.TleSource + ", " + F(s.TleAgeDays, "0.0") + " d old" : "SAMPLE ORBIT - not the real position").Append('\n');
+            _sb.Append(s.IsRealPosition ? s.TleSource + ", " + F(s.TleAgeDays, "0.0") + " d old" : "SAMPLE ORBIT - not the real position");
+            _sb.Append('\n');
             // What each button does when pressed now.
             _sb.Append(IssMode ? "at the ISS" : "to the ISS").Append("  /  ").Append(s.AlwaysDay ? "real night" : "always day").Append('\n');
             _sb.Append(_names ? "names off" : "names on").Append("  /  ").Append(InFarView ? "back down" : "far view").Append('\n');
-            _sb.Append(XrRunning() ? "press: fly to the name you look at" : "TAB: search    F: name under mouse");
+            _sb.Append(XrRunning() ? "press: fly to the name you look at" : "TAB search   F fly to pointed name");
             string right = _sb.ToString();
             if (_rightValues.text != right) _rightValues.text = right;
+            FitHud();
         }
 
         // ------------------------------------------------------------------ head tracking
@@ -742,17 +937,30 @@ namespace IssView
             double carry = _scene.GroundSpeedKmS * DriftFactor * dt;
             _scene.AlongTrackKm += (_driftDir.y - 1f) * carry;
             _scene.CrossTrackKm += _driftDir.x * carry;
-            // Never slower than 0.15 km/s at full stick, so you can still move around near the ground.
+            // Never slower than 0.15 km/s at full stick, so you can still move around near the ground - but slower
+            // again within about a kilometre of it (down to 20 m/s), where 150 m/s is far too fast to look at anything.
             // Never faster than about a quarter of the way round the globe in three seconds.
-            double speed = Math.Max(0.15, Math.Min(3500.0, MaxFlySpeedKmS * (height / 420.0)));
+            double agl = Math.Max(0.0, _scene.HeightKm - _scene.GroundHeightKm);
+            double slowest = Math.Max(0.02, Math.Min(0.15, agl * 0.12));
+            double speed = Math.Max(slowest, Math.Min(3500.0, MaxFlySpeedKmS * (height / 420.0)));
             _scene.AlongTrackKm += move.z * speed * dt;
             _scene.CrossTrackKm += move.x * speed * dt;
             _scene.WarpRate = new Vector2(move.x, move.z).magnitude * speed / 7.66;
             // The vertical part of the line of sight changes your height. The speed is proportional to the height,
             // so flying down towards a place slows down as you get closer instead of hitting the ground.
             double target = height + move.y * speed * dt;
-            if (climb != 0f) target *= Math.Exp(climb * 0.9 * dt);
+            // Climbing and descending: in proportion to your height above the ground (not above sea level: over high
+            // ground that would be far too fast).
+            if (climb != 0f) target += Math.Max(0.05, agl) * (Math.Exp(climb * 0.9 * dt) - 1.0);
             target = Math.Max(OrbitScene.MinAltitudeKm, Math.Min(OrbitScene.MaxAltitudeKm, target));
+            // While the ground is holding you up, the height you asked for is below where you are. Going down further
+            // does nothing then (and must not add to that hidden depth, or you would have to climb all of it back
+            // before anything happened); going up starts from where you really are.
+            if (_scene.GroundLiftKm > 0.0)
+            {
+                if (target > height) _scene.AltitudeOffsetKm += _scene.GroundLiftKm;
+                else target = height;
+            }
             if (target != height)
             {
                 _scene.AltitudeOffsetKm += target - height;
@@ -837,6 +1045,8 @@ namespace IssView
                 reset = false;
                 light = false;
                 // While the "go to" box is open the keys go to it, not to the flight.
+                // F12: a picture of the view as it is, into the Screenshots folder next to the program.
+                if (kb != null && kb.f12Key.wasPressedThisFrame) TakeScreenshot();
                 bool typing = GoToKeys(kb);
                 ShowGoto();
                 if (!typing && kb != null)
@@ -885,6 +1095,13 @@ namespace IssView
             PlaceHud();
             _scene.Update(now, _cam.transform.position, dt);
             Arrive(dt);
+            // Close to the ground the near clipping plane comes in (50 m would cut away the rock you fly along).
+            // With Google's 3D tiles, which use the ordinary depth buffer, the far plane comes in as well: the depth
+            // buffer is spread over less, and nothing drawn then is further away than the sky.
+            float nearClip = Mathf.Clamp((float)(_scene.HeightKm - _scene.GroundHeightKm) * 0.1f, 0.004f, 0.05f);
+            if (Mathf.Abs(_cam.nearClipPlane - nearClip) > nearClip * 0.05f) _cam.nearClipPlane = nearClip;
+            float farClip = _scene.GoogleGround ? 20000f : 300000f;
+            if (_cam.farClipPlane != farClip) _cam.farClipPlane = farClip;
             _places.Update(_scene, _cam, dt);
             _sky.Update(_scene, _cam);
             _hudT += dt;
