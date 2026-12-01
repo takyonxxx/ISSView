@@ -5,6 +5,9 @@
 // other with slightly different heights; a coarser level is written a little further away than it is (more, the
 // coarser it is compared with the finest level in use), so the finest tile present always wins. A coarse level never
 // has to hide a finer one: the finer levels are the ones closer to you.
+// The relief of two levels can differ by more than that push (a coarse level cuts off valleys and ridges), so the
+// order is also enforced with the stencil buffer: the finest tiles are drawn first (render queue, set from script) and
+// write their zoom; a tile is only drawn where nothing finer has been drawn. Tiles of the same zoom are sorted by depth.
 // Sun direction, Earth centre, the always-day switch and the finest zoom come from script: _IssSunDir,
 // _IssEarthCentre, _IssAlwaysDay, _IssFinestZoom.
 // Supports single-pass instanced stereo (Quest).
@@ -16,6 +19,7 @@ Shader "IssView/Earth"
         _Color ("Colour", Color) = (1, 1, 1, 1)
         _Zoom ("Tile zoom", Float) = 3
         _MorphRadius ("Ground radius of this level (km)", Float) = 1000000
+        _TileCentre ("Origin of the mesh from the Earth's centre (km)", Vector) = (0, 0, 0, 0)
     }
     SubShader
     {
@@ -25,6 +29,12 @@ Shader "IssView/Earth"
             ZWrite On
             ZTest LEqual
             Cull Back
+            Stencil
+            {
+                Ref [_Zoom]
+                Comp GEqual
+                Pass Replace
+            }
 
             CGPROGRAM
             #pragma vertex vert
@@ -42,6 +52,9 @@ Shader "IssView/Earth"
             float _Zoom;
             float _MorphRadius;
             float4 _IssUpDir;           // the point below the viewer, as a direction in the Earth's own axes
+            // A tile's vertices are measured from the tile's own centre, not from the centre of the Earth (6371 km
+            // away, where a float only resolves half a metre: the ground would tremble when you are close to it).
+            float4 _TileCentre;
 
             struct appdata
             {
@@ -67,7 +80,7 @@ Shader "IssView/Earth"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 // Towards the outer edge of its level a tile takes the shape of the next coarser level, so that the
                 // two join without a step where this level ends (the tiles' own axes are the Earth's).
-                float3 radial = normalize(i.vertex.xyz);
+                float3 radial = normalize(i.vertex.xyz + _TileCentre.xyz);
                 float ground = 6371.0 * length(radial - _IssUpDir.xyz);
                 i.vertex.xyz += radial * (i.texcoord1.x * smoothstep(0.78 * _MorphRadius, 0.95 * _MorphRadius, ground));
                 o.pos = UnityObjectToClipPos(i.vertex);

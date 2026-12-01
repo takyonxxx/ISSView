@@ -129,8 +129,6 @@ namespace IssView
                     float along = Vector3.Dot(toEarth, dir);
                     if (along > 0f && (toEarth - dir * along).sqrMagnitude < block * block) visible = false;
                 }
-                if (l.root.gameObject.activeSelf != visible) l.root.gameObject.SetActive(visible);
-                if (!visible) continue;
                 // Upright with respect to the world's up, so that the names do not swim when you turn your head; only
                 // straight above and below you (where that is undefined) your own up direction is used.
                 Vector3 up = Vector3.up - dir * dir.y;
@@ -138,6 +136,11 @@ namespace IssView
                 up = up.sqrMagnitude > 1e-6f ? up.normalized : Vector3.up;
                 Vector3 pos = camPos + (dir - up * Mathf.Tan(GapDeg * Mathf.Deg2Rad)) * Dist;
                 float size = Dist * Mathf.Tan((l.item.deep ? DeepSizeDeg : StarSizeDeg) * Mathf.Deg2Rad);
+                // Not across the telemetry panels (the text hangs below its point: about 0.6 letter heights wide per letter).
+                if (visible && HudMask.Covers(pos - up * (0.6f * size), 0.3f * l.item.name.Length * size, 0.7f * size))
+                    visible = false;
+                if (l.root.gameObject.activeSelf != visible) l.root.gameObject.SetActive(visible);
+                if (!visible) continue;
                 l.root.SetPositionAndRotation(pos, Quaternion.LookRotation(dir, up));
                 l.root.localScale = new Vector3(size, size, size);
             }

@@ -17,12 +17,18 @@ namespace IssView
     {
         public const string Url = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/";
         public const int Size = 256;
-        const int MaxLoaded = 160;
+        const int MaxLoaded = 320;
+        /// <summary>
+        /// The finest zoom that is downloaded. The data has no more detail than this almost anywhere (30 m), and finer
+        /// tiles are not there for every place. Heights asked for at a finer zoom are interpolated from this one, and
+        /// in the same way from the next coarser level whenever a tile could not be had: never a hole at sea level.
+        /// </summary>
+        public const int MaxZoom = 13;
 
         class Entry
         {
             public float[] km;              // Size x Size heights in km, row 0 = north
-            public int state;               // 0 not there yet, 1 downloading, 2 ready, 3 failed
+            public int state;               // 0 not there yet, 1 downloading, 2 ready, 3 failed, 4 not on the server
             public UnityWebRequest req;
             public float retryAt;
             public int used;
@@ -60,6 +66,7 @@ namespace IssView
                 _map[key] = e;
             }
             e.used = ++_clock;
+            if (e.state == 4) return 3;
             if (e.state == 2)
             {
                 km = e.km;
@@ -99,20 +106,40 @@ namespace IssView
         /// </summary>
         public int RequestArea(int z, int gx0, int gy0, int gx1, int gy1)
         {
+            if (z < 0) return 2;
+            if (z > MaxZoom)
+            {
+                // Finer than what is downloaded: the same ground at the finest zoom there is (plus one pixel, for
+                // the interpolation).
+                int s = z - MaxZoom;
+                return RequestArea(MaxZoom, gx0 >> s, gy0 >> s, (gx1 >> s) + 1, (gy1 >> s) + 1);
+            }
             int n = 1 << z, total = n * Size;
             gy0 = Math.Max(0, Math.Min(total - 1, gy0));
             gy1 = Math.Max(0, Math.Min(total - 1, gy1));
-            bool waiting = false;
+            bool waiting = false, missing = false;
             float[] km;
             for (int ty = gy0 / Size; ty <= gy1 / Size; ty++)
                 for (int tx = FloorDiv(gx0, Size); tx <= FloorDiv(gx1, Size); tx++)
-                    if (Request(z, ((tx % n) + n) % n, ty, out km) == 0) waiting = true;
+                {
+                    int r = Request(z, ((tx % n) + n) % n, ty, out km);
+                    if (r == 0) waiting = true;
+                    else if (r == 3) missing = true;
+                }
+            // A tile that cannot be had is filled in from the next coarser level: make sure that one is there.
+            if (missing && RequestArea(z - 1, gx0 >> 1, gy0 >> 1, (gx1 >> 1) + 1, (gy1 >> 1) + 1) == 0) waiting = true;
             return waiting ? 0 : 2;
         }
 
         /// <summary>The files RequestArea would need: (address, path) of each tile, for the editor capture.</summary>
         public static void AreaFiles(int z, int gx0, int gy0, int gx1, int gy1, List<KeyValuePair<string, string>> into, HashSet<string> seen)
         {
+            if (z < 0) return;
+            if (z > MaxZoom)
+            {
+                int s = z - MaxZoom;
+                z = MaxZoom; gx0 >>= s; gy0 >>= s; gx1 = (gx1 >> s) + 1; gy1 = (gy1 >> s) + 1;
+            }
             int n = 1 << z, total = n * Size;
             gy0 = Math.Max(0, Math.Min(total - 1, gy0));
             gy1 = Math.Max(0, Math.Min(total - 1, gy1));
@@ -131,11 +158,35 @@ namespace IssView
         long _lastKey = -1;
 
         /// <summary>
-        /// Height (km) of one pixel of zoom z by its global pixel number; 0 if that tile is not loaded. Neighbouring
-        /// imagery tiles read their shared edge from the same pixels this way, so their edges fit exactly.
+        /// Height (km) of one pixel of zoom z by its global pixel number. Neighbouring imagery tiles read their shared
+        /// edge from the same pixels this way, so their edges fit exactly. If that zoom is finer than what is
+        /// downloaded, or its tile is not loaded (it failed, or is not on the server), the height is interpolated from
+        /// the finest coarser level that is loaded there; 0 only if nothing at all is loaded.
         /// </summary>
         public float Pixel(int z, int gx, int gy)
         {
+            float v;
+            if (z <= MaxZoom && TryPixel(z, gx, gy, out v)) return v;
+            for (int zz = Math.Min(z - 1, MaxZoom); zz >= 0; zz--)
+            {
+                // The same spot in the coarser level's pixel numbers (a pixel number is the position of its corner).
+                double k = 1.0 / (1 << (z - zz));
+                double fx = gx * k, fy = gy * k;
+                int x0 = (int)Math.Floor(fx), y0 = (int)Math.Floor(fy);
+                float tx = (float)(fx - x0), ty = (float)(fy - y0);
+                float a, b, c, d;
+                if (!TryPixel(zz, x0, y0, out a)) continue;
+                if (tx <= 0f && ty <= 0f) return a;
+                if (!TryPixel(zz, x0 + 1, y0, out b) || !TryPixel(zz, x0, y0 + 1, out c) || !TryPixel(zz, x0 + 1, y0 + 1, out d)) continue;
+                return (a + (b - a) * tx) * (1f - ty) + (c + (d - c) * tx) * ty;
+            }
+            return 0f;
+        }
+
+        /// <summary>The height of one pixel if its tile is loaded.</summary>
+        bool TryPixel(int z, int gx, int gy, out float km)
+        {
+            km = 0f;
             int n = 1 << z, total = n * Size;
             gx = ((gx % total) + total) % total;
             gy = gy < 0 ? 0 : gy >= total ? total - 1 : gy;
@@ -146,8 +197,9 @@ namespace IssView
                 if (!_map.TryGetValue(key, out _last)) _last = null;
             }
             Entry e = _last;
-            if (e == null || e.state != 2) return 0f;
-            return e.km[(gy % Size) * Size + (gx % Size)];
+            if (e == null || e.state != 2) return false;
+            km = e.km[(gy % Size) * Size + (gx % Size)];
+            return true;
         }
 
         /// <summary>Finishes downloads. Call once per frame.</summary>
@@ -160,6 +212,8 @@ namespace IssView
                 if (!e.req.isDone) continue;
                 bool ok = e.req.result == UnityWebRequest.Result.Success;
                 byte[] data = ok ? e.req.downloadHandler.data : null;
+                // The server answers 403 or 404 for a tile it does not have: do not ask again.
+                bool none = !ok && (e.req.responseCode == 403 || e.req.responseCode == 404);
                 e.req.Dispose();
                 e.req = null;
                 _loading.RemoveAt(i);
@@ -173,6 +227,7 @@ namespace IssView
                     }
                     catch (Exception) { }
                 }
+                else if (none) e.state = 4;
                 else
                 {
                     e.state = 3;
@@ -236,7 +291,7 @@ namespace IssView
             double lat = Math.Asin(Math.Max(-1.0, Math.Min(1.0, dir.z))) / Astro.Deg, lon = Math.Atan2(dir.y, dir.x) / Astro.Deg;
             double la = Math.Max(-85.0, Math.Min(85.0, lat)) * Astro.Deg;
             double xf = (lon + 180.0) / 360.0, yf = (1.0 - Math.Log(Math.Tan(la) + 1.0 / Math.Cos(la)) / Math.PI) * 0.5;
-            for (int z = 11; z >= 1; z--)
+            for (int z = MaxZoom; z >= 1; z--)
             {
                 int n = 1 << z;
                 double px = xf * n, py = yf * n;

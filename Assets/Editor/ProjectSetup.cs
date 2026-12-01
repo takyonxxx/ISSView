@@ -36,6 +36,7 @@ namespace IssView.EditorTools
             {
                 EnsureScene();
                 EnsureNames();
+                RenderPipelineSetup.Ensure();
                 if (File.Exists(BuildFlag) && EditorUserBuildSettings.activeBuildTarget == BuildTarget.Android)
                 {
                     File.Delete(BuildFlag);

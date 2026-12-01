@@ -14,9 +14,9 @@ namespace IssView
     ///    the real ones.
     ///  - Station position: computed from a current TLE downloaded from CelesTrak (Astro.SatEci). If the download
     ///    fails the cached TLE is used; with no TLE at all a SAMPLE orbit is used (IsRealPosition is then false).
-    ///  - Earth: Esri World Imagery tiles, level of detail by ground distance (zoom 8 below the station, 7 / 6 / 5
-    ///    towards the horizon, zoom 3 for the whole globe). Tiles are downloaded as the station moves, cached on disk
-    ///    and released when they fall behind.
+    ///  - Earth: Esri World Imagery tiles, level of detail by ground distance (zoom 9 below the station, 8 / 7 / 6 / 5
+    ///    towards the horizon, zoom 3 for the whole globe; down to zoom 19, the finest the imagery has, near the
+    ///    ground). Tiles are downloaded as the station moves, cached on disk and released when they fall behind.
     ///  - Sun, Moon and stars are in their real directions for the current time. The Moon is drawn 3 times larger than
     ///    real so that its phase is visible in the headset (its direction is real).
     /// </summary>
@@ -39,10 +39,13 @@ namespace IssView
 
         // Levels of detail. Zoom 3 always covers the whole globe. Every finer zoom z is used within a ground radius of
         // 350 km x 2^(8 - z) around the point below you (zoom 8 within 350 km, 7 within 700 km, ...), which keeps the
-        // number of tiles per level about the same. Which zooms are active depends on your height: the finest one is
-        // zoom 8 at the station's height and one zoom finer every time the height halves (up to zoom 15 near the
-        // ground); levels that would only cover ground beyond the horizon are left out.
-        const int BaseZoom = 3, FinestZoom = 15;
+        // number of tiles per level about the same. Which zooms are active depends on your height above the ground:
+        // the finest one is zoom 9 at the station's height and one zoom finer every time the height halves (up to
+        // zoom 19 below about 500 m); levels that would only cover ground beyond the horizon are left out.
+        // Zoom 19 is the finest level the imagery service has (about 0.3 m per pixel). It is not there everywhere:
+        // beyond SureZoom a tile can be missing or a grey "no data" picture; such a tile is left out and the next
+        // coarser level shows in its place.
+        const int BaseZoom = 3, FinestZoom = 19, SureZoom = 15;
         static float ZoomRadiusKm(int z) { return 350f * Mathf.Pow(2f, 8 - z); }
 
         class Tile
@@ -53,8 +56,9 @@ namespace IssView
             public Material mat;
             public Texture2D tex;
             public UnityWebRequest req;
-            public int state;               // 0 waiting, 1 downloading, 2 shown, 3 failed
+            public int state;               // 0 waiting, 1 downloading, 2 shown, 3 failed, 4 no imagery at this zoom
             public V3d centre;
+            public V3d origin;              // where the mesh's own origin is, from the Earth's centre (km, Earth-fixed)
             public float halfDiagKm, retryAt;
         }
 
@@ -73,7 +77,7 @@ namespace IssView
         public double GroundHeightKm { get; private set; }
         float _selectT = 99f;
 
-        Transform _root, _earth, _stars, _sun, _moon;
+        Transform _root, _earth, _tileRoot, _stars, _sun, _moon;
         Shader _earthShader;
         Material _starMat;
 
@@ -249,16 +253,17 @@ namespace IssView
 
         /// <summary>
         /// Flips the winding of all triangles if needed so that front faces point outward (or inward). In Unity the
-        /// front-face normal is along cross(b - a, c - a).
+        /// front-face normal is along cross(b - a, c - a). origin = where the vertices are measured from, if that is
+        /// not the centre of the sphere.
         /// </summary>
-        static void FaceOutward(Vector3[] v, int[] t, bool outward)
+        static void FaceOutward(Vector3[] v, int[] t, bool outward, Vector3 origin = default(Vector3))
         {
             for (int i = 0; i + 2 < t.Length; i += 3)
             {
                 Vector3 a = v[t[i]], b = v[t[i + 1]], c = v[t[i + 2]];
                 Vector3 nrm = Vector3.Cross(b - a, c - a);
                 if (nrm.sqrMagnitude < 1e-12f) continue;
-                bool isOut = Vector3.Dot(nrm, a + b + c) > 0f;
+                bool isOut = Vector3.Dot(nrm, a + b + c + origin * 3f) > 0f;
                 if (isOut != outward)
                     for (int j = 0; j + 2 < t.Length; j += 3)
                     {
@@ -324,8 +329,9 @@ namespace IssView
             Shader atmoShader = Resources.Load<Shader>("IssView/Atmosphere");
             Shader glowShader = Resources.Load<Shader>("IssView/Glow");
 
-            // Draw order is fixed by render queue, nothing here uses the depth buffer:
-            // stars 1000, Sun 1010, Moon 1020, Earth base 1100, tiles 1100 + zoom, atmosphere 1200.
+            // Draw order is fixed by render queue (only the Earth uses the depth buffer):
+            // stars 1000, Sun 1010, Moon 1020, tiles 1100 + (finest zoom - zoom), Earth base behind them, atmosphere 1200.
+            // The finest tiles are drawn first and mark their pixels (stencil), so a coarser level never draws over them.
 
             // Sky: a sphere around the camera, tied to the inertial (sky) axes, with a real all-sky image.
             _starMat = new Material(starShader);
@@ -355,9 +361,13 @@ namespace IssView
             // Earth: base sphere (ocean colour until the tiles arrive) + tiles + atmosphere shell.
             _earth = new GameObject("Earth").transform;
             _earth.SetParent(_root, false);
+            // The tiles are not children of the Earth object: each one is placed by itself every frame, with its
+            // position worked out in double precision (see PlaceTiles).
+            _tileRoot = new GameObject("Tiles").transform;
+            _tileRoot.SetParent(_root, false);
             Material baseMat = new Material(_earthShader);
             baseMat.color = new Color(0.05f, 0.13f, 0.26f);
-            baseMat.renderQueue = 1100;
+            baseMat.renderQueue = 1101 + FinestZoom;
             // "Zoom 0": behind every tile, also the coarsest ones (their flat patches sag a little below this sphere).
             baseMat.SetFloat("_Zoom", 0f);
             MeshObject(_earth, "Base", SphereMesh(R, 192, 96, false), baseMat);
@@ -484,7 +494,9 @@ namespace IssView
         {
             PumpTle(dt);
             double shift = DebugTimeOffsetSeconds + TimeOffsetSeconds;
-            double jd = Astro.JulianDate(utc) + shift / 86400.0;
+            // Time in days since J2000: fine enough that the station's position does not tremble (see Astro.DaysJ2000).
+            double d2000 = Astro.DaysJ2000(utc) + shift / 86400.0;
+            double jd = d2000 + Astro.J2000Jd;
             SimulatedUtc = utc.AddSeconds(shift);
             Tle tle = _tle;
             if (tle == null)
@@ -500,15 +512,17 @@ namespace IssView
                 tle.m0 = 30.0 * Astro.Deg;
                 tle.n = 15.5 * 2.0 * Math.PI / 86400.0;
             }
-            double gmst = Astro.Gmst(jd);
+            double gmst = Astro.GmstD(d2000);
             const double step = 1.0 / 86400.0;
-            V3d rEci = Astro.SatEci(tle, jd), rEci2 = Astro.SatEci(tle, jd + step);
-            V3d r = Astro.EciToEcef(rEci, gmst), r2 = Astro.EciToEcef(rEci2, Astro.Gmst(jd + step));
+            V3d rEci = Astro.SatEciD(tle, d2000), rEci2 = Astro.SatEciD(tle, d2000 + step);
+            V3d r = Astro.EciToEcef(rEci, gmst), r2 = Astro.EciToEcef(rEci2, Astro.GmstD(d2000 + step));
             V3d vRel = r2 - r;                                   // velocity relative to the ground (km/s)
             OrbitalSpeedKmS = (rEci2 - rEci).Length;
-            GroundSpeedKmS = vRel.Length;
             V3d up = r.Normalized;
-            V3d fwd = (vRel - up * V3d.Dot(vRel, up)).Normalized;
+            V3d vHor = vRel - up * V3d.Dot(vRel, up);
+            // Speed of the point below the station over the ground (the horizontal speed, scaled down to the surface).
+            GroundSpeedKmS = vHor.Length * 6371.0 / r.Length;
+            V3d fwd = vHor.Normalized;
             OrbitPeriodMinutes = 2.0 * Math.PI / tle.n / 60.0;
             TleAgeDays = Astro.JulianDate(utc) - tle.epochJd;
             // Free flight: step sideways off the orbit and change height. "Right" of the direction of travel is
@@ -556,6 +570,10 @@ namespace IssView
             _gmst = gmst;
             _earth.localRotation = q;
             _earth.localPosition = -(q * r.ToUnity());
+            PlaceTiles(r, up, fwd, q);
+            _viewPos = r;
+            _viewUp = up;
+            _viewFwd = fwd;
 
             V3d sunE = Astro.EciToEcef(Astro.SunEci(jd), gmst);
             Vector3 sunW = (q * sunE.ToUnity()).normalized;
@@ -608,6 +626,93 @@ namespace IssView
 
         // ------------------------------------------------------------------ tiles
 
+        V3d _viewPos, _viewUp = new V3d(0, 0, 1), _viewFwd = new V3d(1, 0, 0);
+
+        /// <summary>
+        /// The ground a line of sight meets: the point where a ray from your position in the given direction (world
+        /// axes, e.g. through the mouse pointer) first touches the relief, found by walking along the ray over the
+        /// loaded height data. Gives that point's own latitude and longitude (degrees) and the height of the ground
+        /// there above sea level (km), not the values of the point below you. False if the ray misses the Earth.
+        /// </summary>
+        public bool GroundAlong(Vector3 worldDir, out double latDeg, out double lonDeg, out double groundKm)
+        {
+            latDeg = lonDeg = groundKm = 0.0;
+            if (worldDir.sqrMagnitude < 1e-12f) return false;
+            // World axes -> viewer frame without the view tilt -> Earth-fixed axes (the inverse of PlaceTiles).
+            double a = ViewTiltDeg * Astro.Deg, ca = Math.Cos(a), sa = Math.Sin(a);
+            double x = worldDir.x, y = worldDir.y * ca - worldDir.z * sa, z = worldDir.y * sa + worldDir.z * ca;
+            V3d up = _viewUp, fwd = _viewFwd;
+            double ux = up.x, uy = up.z, uz = up.y, fx = fwd.x, fy = fwd.z, fz = fwd.y;
+            double rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
+            V3d d = new V3d(x * rx + y * ux + z * fx, x * rz + y * uz + z * fz, x * ry + y * uy + z * fy).Normalized;
+            V3d o = _viewPos;
+            // Start where the ray enters the shell that holds all relief (nothing on Earth is higher than 9 km).
+            const double top = 6371.0 + 9.5;
+            double b = V3d.Dot(o, d), c = V3d.Dot(o, o), t = 0.0;
+            if (c > top * top)
+            {
+                double disc = b * b - (c - top * top);
+                if (disc < 0.0) return false;
+                t = -b - Math.Sqrt(disc);
+                if (t < 0.0) return false;
+            }
+            double prev = t;
+            for (int i = 0; i < 600; i++)
+            {
+                V3d p = o + d * t;
+                double len = p.Length;
+                double alt = len - 6371.0 - _dem.HeightKm(p * (1.0 / len));
+                if (alt <= 0.0)
+                {
+                    // Passed through the surface between the last two steps: close in on the crossing.
+                    double lo = prev, hi = t;
+                    for (int k = 0; k < 24; k++)
+                    {
+                        double mid = 0.5 * (lo + hi);
+                        V3d m = o + d * mid;
+                        double ml = m.Length;
+                        if (ml - 6371.0 - _dem.HeightKm(m * (1.0 / ml)) <= 0.0) hi = mid; else lo = mid;
+                    }
+                    V3d hit = (o + d * hi).Normalized;
+                    latDeg = Math.Asin(Math.Max(-1.0, Math.Min(1.0, hit.z))) / Astro.Deg;
+                    lonDeg = Math.Atan2(hit.y, hit.x) / Astro.Deg;
+                    groundKm = _dem.HeightKm(hit);
+                    return true;
+                }
+                if (len > top + 0.01 && V3d.Dot(p, d) > 0.0) return false;      // out of the shell again: sky
+                prev = t;
+                t += Math.Max(0.003, alt * 0.4);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Puts every shown tile in its place. A tile's position relative to you is the small difference of two
+        /// 6371 km long vectors; in single precision (the transform of a parent "Earth" object) that difference is only
+        /// good to about a metre and changes from frame to frame, which makes the ground tremble when you are a few
+        /// hundred metres above it. So it is worked out here in double precision, tile by tile.
+        /// r = your position, up / fwd = the viewer frame's axes (all Earth-fixed), q = the same frame as a rotation.
+        /// </summary>
+        void PlaceTiles(V3d r, V3d up, V3d fwd, Quaternion q)
+        {
+            // The viewer frame in Unity's axes (Y and Z swapped): right = cross(up, forward).
+            double ux = up.x, uy = up.z, uz = up.y, fx = fwd.x, fy = fwd.z, fz = fwd.y;
+            double rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
+            double tilt = -ViewTiltDeg * Astro.Deg, ct = Math.Cos(tilt), st = Math.Sin(tilt);
+            foreach (KeyValuePair<long, Tile> kv in _tiles)
+            {
+                Tile t = kv.Value;
+                if (t.state != 2 || t.go == null) continue;
+                double dx = t.origin.x - r.x, dy = t.origin.z - r.z, dz = t.origin.y - r.y;      // Unity axes
+                double x = dx * rx + dy * ry + dz * rz;
+                double y = dx * ux + dy * uy + dz * uz;
+                double z = dx * fx + dy * fy + dz * fz;
+                // The view tilt: a rotation about the X axis.
+                t.go.transform.SetLocalPositionAndRotation(
+                    new Vector3((float)x, (float)(y * ct - z * st), (float)(y * st + z * ct)), q);
+            }
+        }
+
         static long Key(int z, int x, int y) { return ((long)z << 40) | ((long)x << 20) | (long)y; }
 
         static double TileLat(double yFrac)
@@ -625,7 +730,9 @@ namespace IssView
         {
             _stamp++;
             double lat = Math.Asin(_up.z) / Astro.Deg, lon = Math.Atan2(_up.y, _up.x) / Astro.Deg;
-            int finest = Mathf.Clamp(8 - Mathf.RoundToInt((float)Math.Log(Math.Max(0.5, _heightKm) / 420.0, 2.0)), BaseZoom + 2, FinestZoom);
+            // By the height above the real ground: over a mountain you are closer to it than your altitude says.
+            double aboveGround = Math.Max(0.15, _heightKm - GroundHeightKm);
+            int finest = Mathf.Clamp(9 - Mathf.RoundToInt((float)Math.Log(aboveGround / 420.0, 2.0)), BaseZoom + 2, FinestZoom);
             // While flying fast only coarse tiles are requested, finer ones could not arrive in time anyway.
             if (Math.Abs(WarpRate) > 15.0) finest = Math.Min(finest, 5);
             _finest = finest;
@@ -777,10 +884,12 @@ namespace IssView
                 if (t.state != 1 || t.req == null || !t.req.isDone) continue;
                 bool ok = t.req.result == UnityWebRequest.Result.Success;
                 byte[] data = ok ? t.req.downloadHandler.data : null;
+                bool none = !ok && t.z > SureZoom && t.req.responseCode == 404;
                 t.req.Dispose();
                 t.req = null;
                 _downloading--;
-                if (ok && data != null && data.Length > 200)
+                if (none) t.state = 4;                              // the imagery does not go this fine here
+                else if (ok && data != null && data.Length > 200)
                 {
                     try
                     {
@@ -862,26 +971,63 @@ namespace IssView
 
         void Show(Tile t, byte[] jpg)
         {
+            // The finest levels are looked at before they are shown (see NoImagery), so they are kept readable until then.
+            bool check = t.z > SureZoom;
             Texture2D tex = new Texture2D(2, 2, TextureFormat.RGB24, true);
-            if (!tex.LoadImage(jpg, true))
+            if (!tex.LoadImage(jpg, !check))
             {
                 Kill(tex);
                 Fail(t);
                 return;
             }
+            if (check)
+            {
+                if (NoImagery(tex))
+                {
+                    Kill(tex);
+                    t.state = 4;
+                    return;
+                }
+                tex.Apply(true, true);
+            }
             tex.wrapMode = TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Trilinear;
-            tex.anisoLevel = 4;
+            // Sharp towards the horizon too (the ground is mostly seen at a slant).
+            tex.anisoLevel = Application.isMobilePlatform ? 8 : 16;
             t.tex = tex;
+            t.origin = t.centre * R;
             t.mesh = TileMesh(t, t.z >= DemMinZoom ? _dem : null);
             t.mat = new Material(_earthShader);
             t.mat.mainTexture = tex;
+            t.mat.SetVector("_TileCentre", t.origin.ToUnity());
             t.mat.SetFloat("_Zoom", t.z);
             t.mat.SetFloat("_MorphRadius", ZoomRadiusKm(t.z));
-            t.mat.renderQueue = 1100 + t.z;           // finer zoom is drawn later, on top
-            t.go = MeshObject(_earth, "Tile " + t.z + "/" + t.x + "/" + t.y, t.mesh, t.mat);
+            t.mat.renderQueue = 1100 + FinestZoom - t.z;  // finer zoom is drawn first and keeps its pixels (stencil)
+            t.go = MeshObject(_tileRoot, "Tile " + t.z + "/" + t.x + "/" + t.y, t.mesh, t.mat);
+            // Out of sight until PlaceTiles puts it in its place (on the next frame at the latest).
+            t.go.transform.localPosition = new Vector3(0f, -1e7f, 0f);
             t.state = 2;
             _ready++;
+        }
+
+        /// <summary>
+        /// Where the imagery does not go as fine as the zoom asked for, the service sends a grey picture with a
+        /// "no data" text instead of an error. True if the picture has no colour at all (every sampled pixel is grey);
+        /// the tile is then left out. Real ground that happens to be pure grey only loses one level of sharpness.
+        /// </summary>
+        static bool NoImagery(Texture2D tex)
+        {
+            int w = tex.width, h = tex.height;
+            if (w < 64 || h < 64) return true;
+            Color32[] px = tex.GetPixels32();
+            for (int y = 4; y < h; y += 8)
+                for (int x = 4; x < w; x += 8)
+                {
+                    Color32 c = px[y * w + x];
+                    int hi = Math.Max(c.r, Math.Max(c.g, c.b)), lo = Math.Min(c.r, Math.Min(c.g, c.b));
+                    if (hi - lo > 12) return false;
+                }
+            return true;
         }
 
         /// <summary>
@@ -891,6 +1037,8 @@ namespace IssView
         /// that spot; the shader adds that towards the outer edge of the level, so that where a level ends its
         /// surface is exactly the coarser one's and the two join without a step.
         /// A skirt hangs down from the edges; it only shows while a neighbour is still loading.
+        /// The vertices are measured from the tile's own origin (t.origin), not from the centre of the Earth, and are
+        /// worked out in double precision: see PlaceTiles.
         /// </summary>
         static Mesh TileMesh(Tile t, Elevation dem)
         {
@@ -903,6 +1051,7 @@ namespace IssView
             Vector2[] uv = new Vector2[v.Length];
             Vector2[] morph = relief ? new Vector2[v.Length] : null;
             float[] h = new float[grid];
+            V3d[] dir = new V3d[grid];
             for (int j = 0; j <= g; j++)
             {
                 double lat = TileLat((t.y + (double)j / g) / n);
@@ -926,7 +1075,8 @@ namespace IssView
                         else c = 0.5f * (dem.Pixel(ze - 1, u0 + 1, v0) + dem.Pixel(ze - 1, u0, v0 + 1));
                         morph[k] = new Vector2(c - h[k], 0f);
                     }
-                    v[k] = Astro.DirFromLatLon(lat, lon).ToUnity() * (R + h[k]);
+                    dir[k] = Astro.DirFromLatLon(lat, lon);
+                    v[k] = (dir[k] * ((double)R + h[k]) - t.origin).ToUnity();
                     uv[k] = new Vector2((float)i / g, 1f - (float)j / g);
                 }
             }
@@ -940,7 +1090,7 @@ namespace IssView
                     tri[q++] = b; tri[q++] = d; tri[q++] = c;
                 }
             // The surface triangles all turn the same way; make them face outward. (Done on the surface only.)
-            FaceOutward(v, tri, true);
+            FaceOutward(v, tri, true, t.origin.ToUnity());
             if (relief)
             {
                 // Skirt: a copy of each edge, lowered, joined to the edge by a wall that is visible from both sides.
@@ -950,7 +1100,7 @@ namespace IssView
                     {
                         int src = e == 0 ? s : e == 1 ? g * row + s : e == 2 ? s * row : s * row + g;
                         int dst = grid + e * row + s;
-                        v[dst] = v[src].normalized * (R + h[src] - drop);
+                        v[dst] = (dir[src] * ((double)R + h[src] - drop) - t.origin).ToUnity();
                         uv[dst] = uv[src];
                         morph[dst] = morph[src];
                         if (s == g) continue;

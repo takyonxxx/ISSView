@@ -4,19 +4,19 @@ A VR view of the Earth from the International Space Station, for Meta Quest 2 / 
 its current real position and travel along its orbit at its real speed, with the Earth scrolling below and the Sun,
 the Moon and the stars in their real directions.
 
-- Unity **6000.6.11f1**, built-in render pipeline, OpenXR, Input System.
+- Unity **6000.6.11f1**, Universal Render Pipeline (URP), OpenXR, Input System.
 - The scene file is empty; everything is built at run time by `Assets/Scripts/Viewer.cs`.
 
 ## What you see
 
 | Thing | How it is done |
 |---|---|
-| Station position | A current TLE is downloaded (CelesTrak, with wheretheiss.at as a fallback; cached for 3 hours) and propagated (Kepler orbit plus the secular J2 drift). Checked against a live ISS position service: about 10 km off, which the station covers in 1.3 seconds. |
-| Earth | Esri World Imagery tiles on a sphere, level of detail by ground distance: zoom 8 below you, 7 / 6 / 5 towards the horizon, zoom 3 for the whole globe. Tiles are downloaded as you move, cached on disk and released behind you. |
+| Station position | A current TLE is downloaded (CelesTrak, with wheretheiss.at as a fallback; cached for 3 hours) and propagated with SGP4, the orbit model the TLE is made for (the code agrees with the reference implementation to better than a millimetre). With a fresh TLE the position is good to about a kilometre. |
+| Earth | Esri World Imagery tiles on a sphere, level of detail by ground distance: zoom 9 below you at the station's height, 8 / 7 / 6 / 5 towards the horizon, zoom 3 for the whole globe; one zoom finer every time your height above the ground halves, down to zoom 19 (about 0.3 m per pixel, the finest the imagery has) below about 500 m. Where the imagery does not go that fine, the next coarser level is shown. The finest level present always wins: a coarser level is never drawn over it. Tiles are downloaded as you move, cached on disk and released behind you. |
 | Atmosphere | A thin bright line on the horizon fading through blue into black, computed per pixel from the height at which the view ray passes the Earth; a pale haze over the ground towards the limb; a faint green airglow band on the night side. |
 | Relief | The ground has its real height: every imagery tile is built from the open AWS "Terrain Tiles" elevation data (16 x 16 heights per tile, taken 4 zoom levels coarser, cached on disk). Mountains and valleys are in true scale, with no exaggeration. You cannot fly lower than 250 m above the real ground. The sea is drawn at sea level. |
 | Sky names | The 45 best known stars and 11 galaxies, clusters and nebulae (Andromeda, the Magellanic Clouds, the Pleiades, the Orion Nebula, the centre of the Milky Way ...) are labelled on the sky. Hidden where the Earth covers them. |
-| Place names | Cities, seas and landmarks are labelled on the globe as you pass over them (a hand-written list of about 250 places, with more detail over Türkiye). More names appear the lower you fly. |
+| Place names | Cities, seas and landmarks are labelled on the globe as you pass over them (a hand-written list of about 250 places, with more detail over Türkiye). More names appear the lower you fly. Ancient ruins and archaeological sites (Ephesus, Troy, Göbekli Tepe, Petra, the pyramids ...: 48 in Türkiye, 34 elsewhere) are always shown while in range, in claret red. |
 | Day and night | By default the whole Earth is lit. With real lighting the terminator follows the real direction of the Sun. |
 | Sun | A disc of the real angular size with a halo, in its real direction. It disappears behind the Earth when the station enters the Earth's shadow. |
 | Moon | In its real direction, with the right phase and the real surface (NASA LRO colour mosaic, `MoonMap.jpg`); the near side faces the Earth. Drawn 3 times larger than real so the surface is visible in the headset. Libration is left out. |
@@ -37,16 +37,18 @@ where the station really is right now, the sticks let you fly freely.
 | Right stick | Fly where you are **looking**: forward / back along your line of sight in all three directions (look at a place on the ground and push forward to fly down towards it, look at the sky to climb), left / right sideways at the same height. Faster the further you push and the higher you are, so an approach slows down by itself. When you let go, you keep drifting at orbital speed in the direction you last flew in (forward or back); ISS mode puts you back on the station's own track. |
 | Left stick forward / back | Climb / descend, from 100 000 km down to 1 km above the ground. From 1 500 km up the view tilts step by step so that the Earth comes in front of you as a globe (fully from 20 000 km); place names are hidden above 5 000 km. Below 150 km the orbital motion fades out and stops at the ground (the clock slows with it), so you can hover over a place; the right stick still moves you. |
 | Left stick left / right | Turn by 30° |
-| A (right hand) | ISS mode: the station's real position, in real time |
+| A (right hand) | ISS mode: the station's real position, in real time, facing the way it travels (a turned view is set straight again) |
 | B (right hand) | Lighting: always day (the default, the whole Earth is lit) / real day and night |
 | X (left hand) | Names on / off: place names on the Earth and star / galaxy names on the sky |
 | Y (left hand) | Far view: jump up to 20 000 km, where the Earth is a globe in front of you; press again to go back to the height you came from |
-| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at, drag with the left mouse button = slide the ground like a map |
+| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at (like W / S, this also sets the direction you keep drifting in), drag with the left mouse button = slide the ground like a map |
 
 Two telemetry panels (see-through dark grey) are fixed to the left and right of the view, a little above its centre (in the Windows version: in the top left and top right corners of the window):
 
 - Left: mode (ISS LIVE / ISS ORBIT with the time offset / FREE FLIGHT), date and time in UTC, time in Türkiye (UTC+3),
-  latitude, longitude, altitude, lighting mode.
+  latitude, longitude, altitude, lighting mode. On the desktop the altitude row also shows `cursor 1012 m`: the height
+  above sea level of the ground under the mouse pointer (the spot the pointer is on, not the point below you). In the headset it is `aim 1012 m`: the ground in the middle
+  of your view, marked by a small dot.
 - Right: orbital speed, speed over the ground, heading, orbit period, daylight / eclipse, source and age of the orbit
   data, and what the A / B and X / Y buttons do when pressed now.
 
@@ -86,6 +88,7 @@ To check the scene without a headset: **ISS View > Capture preview images** (`Lo
 | `Assets/Scripts/Astro.cs` | Julian date, sidereal time, Sun and Moon formulas, TLE parsing and propagation |
 | `Assets/Resources/IssView/*.shader` | Earth, atmosphere, stars, Moon, Sun and panel shaders |
 | `Assets/Editor/ProjectSetup.cs` | Scene setup, Quest build, preview capture |
+| `Assets/Editor/RenderPipelineSetup.cs` | Creates the URP assets (`Assets/Settings`) and sets them as the default render pipeline |
 | `Assets/Editor/QuestXrSetup.cs` | Configures OpenXR from code |
 | `Assets/Editor/QuestManifest.cs` | Marks the app as boundaryless, so the headset does not draw the Guardian grid |
 
@@ -93,8 +96,8 @@ To check the scene without a headset: **ISS View > Capture preview images** (`Lo
 
 - If the orbit data cannot be downloaded and there is no cached copy, a sample orbit with the station's shape is
   shown instead and the position is not the real one. A warning is written to the log.
-- The orbit propagation is not full SGP4; expect an error of the order of ten kilometres with a fresh TLE, more as
-  the TLE ages. The TLE is refreshed every 6 hours.
+- The position is as good as the TLE: about a kilometre when it is fresh, more as it ages (it is refreshed every 6
+  hours). The clock of the device must be right: one second off is 7.7 km along the orbit.
 - The imagery is a cloud-free mosaic, not a live picture: there are no clouds and no city lights on the night side.
 - Esri World Imagery tiles are cached on the device but are not part of this repository.
 

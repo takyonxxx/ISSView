@@ -19,6 +19,8 @@ namespace IssView
             public float lat, lon;
             public int tier;
             public V3d dir;
+            public bool pin;        // always shown while in range, even when there are more names than labels
+            public bool hist;       // ancient ruins / archaeological site: written in claret red
         }
 
         class Label
@@ -31,7 +33,7 @@ namespace IssView
         /// <summary>False hides all place names.</summary>
         public bool Visible = true;
 
-        const int MaxLabels = 36;
+        const int MaxLabels = 96;
         const float R = OrbitScene.R;
         static readonly float[] TierRangeKm = { 0f, 2600f, 1500f, 800f };      // at the station's height
         static readonly float[] TierSizeDeg = { 0f, 1.25f, 1.0f, 0.85f };       // apparent height of the letters
@@ -43,9 +45,11 @@ namespace IssView
         Font _font;
         float _selectT = 99f;
 
-        void Add(int tier, string name, float lat, float lon)
+        void Add(int tier, string name, float lat, float lon, bool pin = false)
         {
             Place p;
+            p.pin = pin;
+            p.hist = false;
             p.name = name;
             p.lat = lat;
             p.lon = lon;
@@ -54,9 +58,51 @@ namespace IssView
             _places.Add(p);
         }
 
+        /// <summary>An ancient site: always shown while in range (like the cities of tier 2), in claret red.</summary>
+        void Hist(string name, float lat, float lon)
+        {
+            Add(2, name, lat, lon, true);
+            Place p = _places[_places.Count - 1];
+            p.hist = true;
+            _places[_places.Count - 1] = p;
+        }
+
         void FillPlaces()
         {
+            // ---- Ancient ruins and archaeological sites: Turkiye
+            Hist("Efes", 37.94f, 27.34f); Hist("Troya", 39.957f, 26.239f); Hist("Bergama (Pergamon)", 39.13f, 27.18f);
+            Hist("G\u00F6bekli Tepe", 37.223f, 38.922f); Hist("Hattu\u015Fa", 40.02f, 34.615f); Hist("\u00C7atalh\u00F6y\u00FCk", 37.667f, 32.828f);
+            Hist("Nemrut Da\u011F\u0131", 37.981f, 38.741f); Hist("Afrodisias", 37.709f, 28.724f); Hist("Hierapolis", 37.925f, 29.126f);
+            Hist("Aspendos", 36.939f, 31.172f); Hist("Perge", 36.961f, 30.854f); Hist("Side", 36.767f, 31.389f);
+            Hist("Sagalassos", 37.678f, 30.519f); Hist("Termessos", 36.983f, 30.464f); Hist("Xanthos", 36.357f, 29.318f);
+            Hist("Patara", 36.26f, 29.32f); Hist("Myra", 36.26f, 29.985f); Hist("Olympos", 36.397f, 30.473f);
+            Hist("Phaselis", 36.524f, 30.552f); Hist("Knidos", 36.687f, 27.374f); Hist("Didyma", 37.385f, 27.256f);
+            Hist("Milet", 37.531f, 27.278f); Hist("Priene", 37.659f, 27.297f); Hist("Sardes", 38.488f, 28.04f);
+            Hist("Assos", 39.488f, 26.337f); Hist("Gordion", 39.652f, 31.979f); Hist("Ani", 40.507f, 43.573f);
+            Hist("Zeugma", 37.058f, 37.866f); Hist("Dara", 37.18f, 40.95f); Hist("Harran", 36.863f, 39.031f);
+            Hist("Karatepe", 37.296f, 36.254f); Hist("Alacah\u00F6y\u00FCk", 40.234f, 34.695f); Hist("Aizanoi", 39.2f, 29.61f);
+            Hist("Laodikeia", 37.836f, 29.108f); Hist("Kaunos", 36.826f, 28.621f); Hist("Arykanda", 36.513f, 30.06f);
+            Hist("S\u00FCmela", 40.69f, 39.658f); Hist("Derinkuyu", 38.374f, 34.735f); Hist("K\u00FCltepe", 38.85f, 35.635f);
+            Hist("Arslantepe", 38.382f, 38.361f); Hist("Letoon", 36.332f, 29.29f); Hist("Anavarza", 37.25f, 35.9f);
+            Hist("Hasankeyf", 37.714f, 41.413f); Hist("Stratonikeia", 37.315f, 28.066f); Hist("Teos", 38.177f, 26.785f);
+            Hist("Anemurium", 36.024f, 32.803f); Hist("Uzuncabur\u00E7", 36.58f, 33.925f); Hist("Midas Yaz\u0131l\u0131kaya", 39.2f, 30.71f);
+            // ---- Ancient ruins and archaeological sites: the rest of the world
+            Hist("Giza Pyramids", 29.979f, 31.134f); Hist("Karnak", 25.719f, 32.657f); Hist("Abu Simbel", 22.337f, 31.626f);
+            Hist("Petra", 30.329f, 35.444f); Hist("Palmyra", 34.551f, 38.269f); Hist("Baalbek", 34.007f, 36.204f);
+            Hist("Jerash", 32.281f, 35.891f); Hist("Persepolis", 29.935f, 52.891f); Hist("Babylon", 32.542f, 44.421f);
+            Hist("Ur", 30.963f, 46.103f); Hist("Acropolis", 37.971f, 23.726f); Hist("Delphi", 38.482f, 22.501f);
+            Hist("Olympia", 37.638f, 21.63f); Hist("Mycenae", 37.731f, 22.756f); Hist("Knossos", 35.298f, 25.163f);
+            Hist("Delos", 37.4f, 25.27f); Hist("Colosseum", 41.89f, 12.492f); Hist("Pompeii", 40.751f, 14.487f);
+            Hist("Paestum", 40.42f, 15.005f); Hist("Stonehenge", 51.179f, -1.826f); Hist("Carthage", 36.853f, 10.323f);
+            Hist("Leptis Magna", 32.638f, 14.29f); Hist("Machu Picchu", -13.163f, -72.545f); Hist("Chichen Itza", 20.683f, -88.569f);
+            Hist("Teotihuacan", 19.692f, -98.844f); Hist("Tikal", 17.222f, -89.624f); Hist("Nazca Lines", -14.74f, -75.13f);
+            Hist("Angkor Wat", 13.412f, 103.867f); Hist("Terracotta Army", 34.384f, 109.278f); Hist("Mohenjo-daro", 27.329f, 68.139f);
+            Hist("Borobudur", -7.608f, 110.204f); Hist("Bagan", 21.172f, 94.86f); Hist("Easter Island Moai", -27.12f, -109.35f);
+            Hist("Great Zimbabwe", -20.27f, 30.93f);
+
             // ---- Tier 1: seen from far away
+            // Ayas (a district of Ankara, 45 km west of the city): always shown while it is in range.
+            Add(2, "Aya\u015F", 40.02f, 32.33f, true);
             Add(1, "Istanbul", 41.01f, 28.98f); Add(1, "Ankara", 39.93f, 32.86f); Add(1, "London", 51.51f, -0.13f);
             Add(1, "Paris", 48.86f, 2.35f); Add(1, "Berlin", 52.52f, 13.40f); Add(1, "Madrid", 40.42f, -3.70f);
             Add(1, "Rome", 41.90f, 12.50f); Add(1, "Moscow", 55.75f, 37.62f); Add(1, "Cairo", 30.04f, 31.24f);
@@ -211,9 +257,12 @@ namespace IssView
                 // Hide labels at or beyond the horizon (seen too flat to be useful).
                 // From far away the globe is too small for names: they would only pile up on it.
                 bool visible = Visible && heightKm < 5000.0 && Vector3.Dot(-to / dist, n) > 0.10f;
+                float size = dist * Mathf.Tan(TierSizeDeg[p.tier] * Mathf.Deg2Rad);
+                // Not across the telemetry panels (the text stands on its point: about 0.6 letter heights wide per letter).
+                if (visible && HudMask.Covers(pos + face * new Vector3(0f, 0.6f * size, 0f), 0.3f * p.name.Length * size, 0.7f * size))
+                    visible = false;
                 if (l.root.gameObject.activeSelf != visible) l.root.gameObject.SetActive(visible);
                 if (!visible) continue;
-                float size = dist * Mathf.Tan(TierSizeDeg[p.tier] * Mathf.Deg2Rad);
                 l.root.SetPositionAndRotation(pos, face);
                 l.root.localScale = new Vector3(size, size, size);
             }
@@ -237,8 +286,8 @@ namespace IssView
             if (_pick.Count > MaxLabels)
             {
                 _pick.Sort((a, b) =>
-                    (Astro.GroundDistanceKm(up, _places[a].dir) / TierRangeKm[_places[a].tier])
-                    .CompareTo(Astro.GroundDistanceKm(up, _places[b].dir) / TierRangeKm[_places[b].tier]));
+                    ((_places[a].pin ? -10.0 : 0.0) + Astro.GroundDistanceKm(up, _places[a].dir) / TierRangeKm[_places[a].tier])
+                    .CompareTo((_places[b].pin ? -10.0 : 0.0) + Astro.GroundDistanceKm(up, _places[b].dir) / TierRangeKm[_places[b].tier]));
                 _pick.RemoveRange(MaxLabels, _pick.Count - MaxLabels);
             }
             for (int i = 0; i < _labels.Count; i++)
@@ -255,7 +304,10 @@ namespace IssView
                 string name = _places[place].name;
                 l.text.text = name;
                 l.shadow.text = name;
-                l.text.color = _places[place].tier == 1 ? new Color(1f, 0.95f, 0.70f) : Color.white;
+                // Ancient sites: claret red on a white shadow (dark red on a black shadow cannot be read over the ground).
+                bool hist = _places[place].hist;
+                l.text.color = hist ? new Color(0.62f, 0.04f, 0.16f) : _places[place].tier == 1 ? new Color(1f, 0.95f, 0.70f) : Color.white;
+                l.shadow.color = hist ? new Color(1f, 1f, 1f, 0.95f) : new Color(0f, 0f, 0f, 0.85f);
             }
         }
     }

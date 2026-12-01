@@ -157,6 +157,11 @@ namespace IssView
             _startDone = true;                  // a manual reset wins over the start-up jump
             _farReturnKm = 0.0;
             _driftDir = new Vector2(0f, 1f);
+            // Face the way the station travels again, so that the Earth comes towards you from straight ahead (a view
+            // that was turned makes the ground slide sideways). A wheel push still in flight would take you off again.
+            _wheel = 0f;
+            _yaw = 0f;
+            if (_rig != null) _rig.localRotation = Quaternion.identity;
             _scene.TimeOffsetSeconds = 0.0;
             _scene.AlongTrackKm = 0.0;
             _scene.CrossTrackKm = 0.0;
@@ -168,9 +173,9 @@ namespace IssView
         public void Tick(float dt)
         {
             StartOverTurkiye();
-            HoldOrbit();
+            DateTime now = HoldOrbit();
             PlaceHud();
-            _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
+            _scene.Update(now, _cam.transform.position, dt);
             _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, 1f);
             _sky.Update(_scene, _cam);
             UpdateHud();
@@ -207,7 +212,7 @@ namespace IssView
             tm.color = c;
             Renderer r = go.GetComponent<Renderer>();
             if (_font != null) r.sharedMaterial = _font.material;
-            r.sortingOrder = 30;
+            r.sortingOrder = 50;                    // above the panel's background (40) and every name label (20 - 30)
             r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             r.receiveShadows = false;
             return tm;
@@ -215,6 +220,8 @@ namespace IssView
 
         Transform _hudLeft, _hudRight;
         bool _hudDesktop;
+        GameObject _aim;
+        const float AimDistance = 20f;
 
         /// <summary>
         /// Where the panels sit. In the headset: left and right of the centre of the view, a little above it (the
@@ -226,6 +233,7 @@ namespace IssView
             if (_hudLeft == null || _hudRight == null) return;
             float x = HudX, y = HudY;
             bool desktop = !XrRunning();
+            if (_aim != null && _aim.activeSelf == desktop) _aim.SetActive(!desktop);
             if (desktop != _hudDesktop && _rightNames != null)
             {
                 // The last two rows name the controls: controller buttons in the headset, keys on the desktop.
@@ -242,6 +250,8 @@ namespace IssView
             }
             _hudLeft.localPosition = new Vector3(-x, y, HudDistance);
             _hudRight.localPosition = new Vector3(x, y, HudDistance);
+            // The name labels stay out of the panels (see HudMask).
+            HudMask.Set(_cam.transform, x, y, HudDistance, HudW * 0.5f, (HudRows * HudLine + 0.03f) * 0.5f);
         }
 
         /// <summary>One panel fixed to the head; returns its two text columns. PlaceHud puts it in its place.</summary>
@@ -261,7 +271,7 @@ namespace IssView
             bg.AddComponent<MeshFilter>().sharedMesh = QuadMesh(HudW, h);
             MeshRenderer mr = bg.AddComponent<MeshRenderer>();
             mr.sharedMaterial = back;
-            mr.sortingOrder = 10;
+            mr.sortingOrder = 40;                   // above the place and sky names (20 - 30)
             mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             mr.receiveShadows = false;
             float left = -HudW * 0.5f + 0.018f, top = h * 0.5f - 0.014f;
@@ -273,6 +283,23 @@ namespace IssView
         {
             BuildPanel(-1f, out _leftNames, out _leftValues);
             BuildPanel(1f, out _rightNames, out _rightValues);
+            // Headset only: a small dot in the middle of the view, on the spot whose ground height the left panel
+            // shows ("aim"). It is 0.12 degrees across and sits 20 km out, so that both eyes see it on the ground you
+            // are looking at and not as a double image in front of it.
+            Material dot = new Material(Resources.Load<Shader>("IssView/Hud"));
+            dot.color = new Color(1f, 1f, 1f, 0.85f);
+            dot.renderQueue = 3000;
+            float dotSize = AimDistance * Mathf.Tan(0.12f * Mathf.Deg2Rad);
+            _aim = new GameObject("Aim");
+            _aim.transform.SetParent(_cam.transform, false);
+            _aim.transform.localPosition = new Vector3(0f, 0f, AimDistance);
+            _aim.AddComponent<MeshFilter>().sharedMesh = QuadMesh(dotSize, dotSize);
+            MeshRenderer ar = _aim.AddComponent<MeshRenderer>();
+            ar.sharedMaterial = dot;
+            ar.sortingOrder = 35;                   // above the names, below the panels
+            ar.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            ar.receiveShadows = false;
+            _aim.SetActive(false);
             _leftNames.text = "MODE\nDATE (UTC)\nTIME (UTC)\nTIME (TR)\nLATITUDE\nLONGITUDE\nALTITUDE\nLIGHT";
             _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\nA  /  B\nX  /  Y";
         }
@@ -307,7 +334,31 @@ namespace IssView
             // the ground as it is drawn, so that it reaches the minimum when you are at the bottom.
             double k = Math.Max(0.0, Math.Min(1.0, (s.HeightKm - 50.0) / 250.0));
             double alt = s.HeightKm + (s.AltitudeKm - s.HeightKm) * k;
-            _sb.Append(F(alt, alt < 100.0 ? "0.00" : "0.0")).Append(" km\n");
+            _sb.Append(F(alt, alt < 100.0 ? "0.00" : "0.0")).Append(" km");
+            // Desktop: the height above sea level of the ground under the mouse pointer (the very spot the pointer is
+            // on, found along the line of sight through it - not the point below you).
+            // Headset: the same for the spot in the middle of your view, which is marked by a small dot.
+            if (_cam != null)
+            {
+                double la, lo, gk;
+                if (XrRunning())
+                {
+                    if (s.GroundAlong(_cam.transform.forward, out la, out lo, out gk)) _sb.Append("   aim ").Append(F(gk * 1000.0, "0")).Append(" m");
+                    else _sb.Append("   aim --");
+                }
+                else
+                {
+                    Mouse mouse = Mouse.current;
+                    Vector2 mp = mouse != null ? mouse.position.ReadValue() : new Vector2(-1f, -1f);
+                    if (mp.x >= 0f && mp.y >= 0f && mp.x <= Screen.width && mp.y <= Screen.height)
+                    {
+                        Vector3 dir = _cam.ScreenPointToRay(new Vector3(mp.x, mp.y, 0f)).direction;
+                        if (s.GroundAlong(dir, out la, out lo, out gk)) _sb.Append("   cursor ").Append(F(gk * 1000.0, "0")).Append(" m");
+                        else _sb.Append("   cursor --");
+                    }
+                }
+            }
+            _sb.Append('\n');
             _sb.Append(s.AlwaysDay ? "ALWAYS DAY" : "REAL DAY / NIGHT");
             string left = _sb.ToString();
             if (_leftValues.text != left) _leftValues.text = left;
@@ -432,13 +483,16 @@ namespace IssView
         /// The position follows the clock, so holding back the clock is what slows the orbital motion. The real time
         /// that has passed is used (not the frame time), so nothing slips through on a slow frame.
         /// </summary>
-        void HoldOrbit()
+        DateTime HoldOrbit()
         {
             DateTime now = DateTime.UtcNow;
             double real = _holdUtc.Ticks == 0 ? 0.0 : Math.Max(0.0, Math.Min(60.0, (now - _holdUtc).TotalSeconds));
             _holdUtc = now;
             double drift = DriftFactor;
             if (drift < 1.0) _scene.TimeOffsetSeconds -= (1.0 - drift) * real;
+            // The scene must be drawn for this very reading of the clock: read again a few microseconds later, the
+            // station would have moved several centimetres on and the held position would tremble.
+            return now;
         }
 
         /// <summary>
@@ -593,15 +647,15 @@ namespace IssView
                     far = kb.gKey.isPressed;
                 }
                 // The wheel flies you along your line of sight for a moment: each notch covers roughly a fifth of the
-                // way to what you look at. It does not change the direction you drift in.
-                bool keys = fwdIn != 0f;
+                // way to what you look at. Like W / S it also sets the direction you keep drifting in afterwards:
+                // wheel forward = towards where you look, wheel back = away from it.
                 if (Mathf.Abs(_wheel) > 0.01f)
                 {
                     fwdIn = Mathf.Clamp(fwdIn + _wheel * 3f, -1f, 1f);
                     _wheel *= Mathf.Exp(-5f * dt);
                 }
                 else _wheel = 0f;
-                Fly(fwdIn, side, climb, dt, keys);
+                Fly(fwdIn, side, climb, dt);
                 _cam.transform.localPosition = Vector3.zero;
                 _cam.transform.localRotation = Quaternion.Euler(_pitch, _yaw, 0f);
             }
@@ -620,9 +674,9 @@ namespace IssView
             _farPrev = far;
 
             StartOverTurkiye();
-            HoldOrbit();
+            DateTime now = HoldOrbit();
             PlaceHud();
-            _scene.Update(DateTime.UtcNow, _cam.transform.position, dt);
+            _scene.Update(now, _cam.transform.position, dt);
             _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, dt);
             _sky.Update(_scene, _cam);
             _hudT += dt;
@@ -631,6 +685,33 @@ namespace IssView
                 _hudT = 0f;
                 UpdateHud();
             }
+        }
+    }
+
+    /// <summary>
+    /// Where the two telemetry panels are in the view, for the place and sky names: a name that would lie under a
+    /// panel is hidden, so the names pass behind the panels instead of being written across the telemetry.
+    /// The panels sit at (-x, y) and (+x, y) in the camera's own axes, at a fixed distance in front of it.
+    /// </summary>
+    public static class HudMask
+    {
+        static Transform _cam;
+        static float _x, _y, _dist, _halfW, _halfH;
+
+        public static void Set(Transform cam, float x, float y, float dist, float halfW, float halfH)
+        {
+            _cam = cam; _x = x; _y = y; _dist = dist; _halfW = halfW; _halfH = halfH;
+        }
+
+        /// <summary>True if a text box (world centre, half width and half height in world units) touches a panel.</summary>
+        public static bool Covers(Vector3 centre, float halfWidth, float halfHeight)
+        {
+            if (_cam == null) return false;
+            Vector3 p = _cam.InverseTransformPoint(centre);
+            if (p.z <= 0.01f) return false;
+            float k = _dist / p.z;                  // onto the panels' plane
+            return Mathf.Abs(Mathf.Abs(p.x * k) - _x) < _halfW + halfWidth * k
+                   && Mathf.Abs(p.y * k - _y) < _halfH + halfHeight * k;
         }
     }
 }
