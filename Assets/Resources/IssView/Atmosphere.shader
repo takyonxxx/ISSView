@@ -20,6 +20,15 @@ Shader "IssView/Atmosphere"
             ZWrite Off
             ZTest Always
             Cull Front
+            // Not over the relief: the Earth tiles mark their pixels in the stencil buffer (with their zoom, 3 or
+            // more), and the sky is only drawn where there is no tile. Without this a mountain that stands above
+            // the horizon is painted over with sky, because its view ray passes above the smooth sphere this
+            // shader reckons with.
+            Stencil
+            {
+                Ref 0
+                Comp Equal
+            }
 
             CGPROGRAM
             #pragma vertex vert

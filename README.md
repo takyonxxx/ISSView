@@ -40,15 +40,16 @@ where the station really is right now, the sticks let you fly freely.
 | A (right hand) | ISS mode: the station's real position, in real time, facing the way it travels (a turned view is set straight again) |
 | B (right hand) | Lighting: always day (the default, the whole Earth is lit) / real day and night |
 | X (left hand) | Names on / off: place names on the Earth and star / galaxy names on the sky |
+| Right stick, pressed | Fly to the name you are looking at (the small dot in the middle of the view): you arrive 8 km above it (a place with a view of its own, like Monument Valley, is approached from that side: 500 m up, 4 km away, looking at its three buttes) |
 | Y (left hand) | Far view: jump up to 20 000 km, where the Earth is a globe in front of you; press again to go back to the height you came from |
-| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at (like W / S, this also sets the direction you keep drifting in), drag with the left mouse button = slide the ground like a map |
+| Editor / desktop, no headset | W / S fly forward / back, A / D sideways, E / Q up / down, R or Space = ISS mode, N = lighting, L = names, G = far view, hold the right mouse button to look around, mouse wheel = move towards / away from what you look at (like W / S, this also sets the direction you keep drifting in), Tab = "go to" box (type a part of a name, arrows + Enter), F = fly to the name under the mouse pointer, drag with the left mouse button = slide the ground like a map |
 
 Two telemetry panels (see-through dark grey) are fixed to the left and right of the view, a little above its centre (in the Windows version: in the top left and top right corners of the window):
 
 - Left: mode (ISS LIVE / ISS ORBIT with the time offset / FREE FLIGHT), date and time in UTC, time in Türkiye (UTC+3),
-  latitude, longitude, altitude, lighting mode. On the desktop the altitude row also shows `cursor 1012 m`: the height
-  above sea level of the ground under the mouse pointer (the spot the pointer is on, not the point below you). In the headset it is `aim 1012 m`: the ground in the middle
-  of your view, marked by a small dot.
+  latitude, longitude, altitude, lighting mode, and the ground you point at (`CURSOR`: under the mouse pointer; in the
+  headset `AIM`: the middle of your view, marked by a small dot): that spot's own latitude, longitude and height above
+  sea level, not the values of the point below you.
 - Right: orbital speed, speed over the ground, heading, orbit period, daylight / eclipse, source and age of the orbit
   data, and what the A / B and X / Y buttons do when pressed now.
 
@@ -98,7 +99,8 @@ To check the scene without a headset: **ISS View > Capture preview images** (`Lo
   shown instead and the position is not the real one. A warning is written to the log.
 - The position is as good as the TLE: about a kilometre when it is fresh, more as it ages (it is refreshed every 6
   hours). The clock of the device must be right: one second off is 7.7 km along the orbit.
-- The imagery is a cloud-free mosaic, not a live picture: there are no clouds and no city lights on the night side.
+- The imagery is a cloud-free mosaic, not a live picture: there are no clouds. The city lights on the night
+  side (real day / night lighting) are NASA's "Earth at Night" picture of 2012, not tonight's.
 - Esri World Imagery tiles are cached on the device but are not part of this repository.
 
 ## Image credits

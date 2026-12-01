@@ -48,7 +48,7 @@ namespace IssView
         // upright rectangles. Their centres are 20 degrees to the side and 5 degrees above the centre of the view.
         const float HudDistance = 1.4f, HudX = 0.51f, HudY = 0.12f;
         const float HudW = 0.64f, HudLine = 0.0326f, HudText = 0.024f, HudValueX = 0.215f;
-        const int HudRows = 8;
+        const int HudRows = 9;
 
         readonly OrbitScene _scene = new OrbitScene();
         readonly PlaceLabels _places = new PlaceLabels();
@@ -101,7 +101,12 @@ namespace IssView
         }
 
         void OnEnable() { Application.onBeforeRender += BeforeRender; }
-        void OnDisable() { Application.onBeforeRender -= BeforeRender; }
+        void OnDisable()
+        {
+            Application.onBeforeRender -= BeforeRender;
+            if (_textHooked && Keyboard.current != null) Keyboard.current.onTextInput -= OnTextInput;
+            _textHooked = false;
+        }
 
         /// <summary>Creates the camera rig, the space scene and the telemetry panels. The editor capture calls this outside play mode.</summary>
         public void Build()
@@ -161,6 +166,7 @@ namespace IssView
             // that was turned makes the ground slide sideways). A wheel push still in flight would take you off again.
             _wheel = 0f;
             _yaw = 0f;
+            _arriveT = 0f;
             if (_rig != null) _rig.localRotation = Quaternion.identity;
             _scene.TimeOffsetSeconds = 0.0;
             _scene.AlongTrackKm = 0.0;
@@ -176,7 +182,7 @@ namespace IssView
             DateTime now = HoldOrbit();
             PlaceHud();
             _scene.Update(now, _cam.transform.position, dt);
-            _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, 1f);
+            _places.Update(_scene, _cam, 1f);
             _sky.Update(_scene, _cam);
             UpdateHud();
         }
@@ -218,6 +224,8 @@ namespace IssView
             return tm;
         }
 
+        const string LeftRows = "MODE\nDATE (UTC)\nTIME (UTC)\nTIME (TR)\nLATITUDE\nLONGITUDE\nALTITUDE\nLIGHT\n";
+        const string RightRows = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\n";
         Transform _hudLeft, _hudRight;
         bool _hudDesktop;
         GameObject _aim;
@@ -238,7 +246,9 @@ namespace IssView
             {
                 // The last two rows name the controls: controller buttons in the headset, keys on the desktop.
                 _hudDesktop = desktop;
-                _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\n" + (desktop ? "R  /  N\nL  /  G" : "A  /  B\nX  /  Y");
+                // The last row of the left panel is the ground you point at: with the mouse, or by looking.
+                _rightNames.text = RightRows + (desktop ? "R  /  N\nL  /  G\nGO TO" : "A  /  B\nX  /  Y\nR STICK");
+                if (_leftNames != null) _leftNames.text = LeftRows + (desktop ? "CURSOR" : "AIM");
             }
             if (desktop)
             {
@@ -283,6 +293,7 @@ namespace IssView
         {
             BuildPanel(-1f, out _leftNames, out _leftValues);
             BuildPanel(1f, out _rightNames, out _rightValues);
+            BuildGoto();
             // Headset only: a small dot in the middle of the view, on the spot whose ground height the left panel
             // shows ("aim"). It is 0.12 degrees across and sits 20 km out, so that both eyes see it on the ground you
             // are looking at and not as a double image in front of it.
@@ -300,8 +311,8 @@ namespace IssView
             ar.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             ar.receiveShadows = false;
             _aim.SetActive(false);
-            _leftNames.text = "MODE\nDATE (UTC)\nTIME (UTC)\nTIME (TR)\nLATITUDE\nLONGITUDE\nALTITUDE\nLIGHT";
-            _rightNames.text = "SPEED\nGROUND\nHEADING\nORBIT\nSUN\nDATA\nA  /  B\nX  /  Y";
+            _leftNames.text = LeftRows + "AIM";
+            _rightNames.text = RightRows + "A  /  B\nX  /  Y\nR STICK";
         }
 
         static string F(double v, string format) { return v.ToString(format, Inv); }
@@ -314,6 +325,202 @@ namespace IssView
             if (a < 7200.0) return sign + F(a / 60.0, "0.0") + " min";
             if (a < 172800.0) return sign + F(a / 3600.0, "0.0") + " h";
             return sign + F(a / 86400.0, "0.0") + " d";
+        }
+
+        /// <summary>
+        /// The direction you point in (world axes): through the mouse pointer on the desktop, straight ahead in the
+        /// headset. False if the pointer is outside the window.
+        /// </summary>
+        bool AimDirection(out Vector3 dir)
+        {
+            dir = Vector3.forward;
+            if (_cam == null) return false;
+            if (XrRunning())
+            {
+                dir = _cam.transform.forward;
+                return true;
+            }
+            Mouse mouse = Mouse.current;
+            if (mouse == null) return false;
+            Vector2 mp = mouse.position.ReadValue();
+            if (mp.x < 0f || mp.y < 0f || mp.x > Screen.width || mp.y > Screen.height) return false;
+            dir = _cam.ScreenPointToRay(new Vector3(mp.x, mp.y, 0f)).direction;
+            return true;
+        }
+
+        // ------------------------------------------------------------------ flying to a place
+
+        // After a jump: for a few seconds your height is kept at _arriveAgl above the ground below you (the height
+        // data of the new place is still loading when you arrive), unless you start flying yourself.
+        float _arriveT;
+        double _arriveAgl, _arriveBrg = double.NaN;
+
+        /// <summary>
+        /// Free flight to a place (its number in the list). Normally you arrive 8 km above its ground and a little
+        /// short of it, looking down at it. A place with a view of its own (Places: View) is approached from that side:
+        /// you look along its compass bearing, at its height and distance.
+        /// (That low the orbital motion has all but stopped, so you stay there.)
+        /// </summary>
+        public void GoToPlace(int place)
+        {
+            if (place < 0) return;
+            V3d dir = _places.DirOf(place);
+            bool xr = XrRunning();
+            _startDone = true;
+            _farReturnKm = 0.0;
+            _wheel = 0f;
+            _driftDir = new Vector2(0f, 1f);
+            _scene.WarpRate = 0.0;
+            if (_rig != null) _rig.localRotation = Quaternion.identity;
+            _yaw = 0f;
+            float brg, up, back;
+            if (_places.ViewOf(place, out brg, out up, out back))
+            {
+                // The point "back" km from the place, on the side you come from (opposite to the bearing).
+                double lon = Math.Atan2(dir.y, dir.x), b = brg * Astro.Deg, d = back / 6371.0;
+                V3d east = new V3d(-Math.Sin(lon), Math.Cos(lon), 0.0), north = V3d.Cross(dir, east);
+                V3d away = (north * Math.Cos(b) + east * Math.Sin(b)) * -1.0;
+                _scene.GoTo(dir * Math.Cos(d) + away * Math.Sin(d), 0.0);
+                _arriveAgl = up;
+                _arriveBrg = brg;                   // the view is turned to it once the new position is worked out
+                if (!xr) _pitch = Mathf.Atan2(up, back) * Mathf.Rad2Deg;
+            }
+            else
+            {
+                // Desktop: the view is set 60 degrees down, the place lies in the middle of it from 0.6 heights back.
+                // Headset: you choose where to look; from 1.5 heights back the place is 34 degrees below straight ahead.
+                const double above = 8.0;
+                _scene.GoTo(dir, above * (xr ? 1.5 : 0.6));
+                _arriveAgl = above;
+                _arriveBrg = double.NaN;
+                if (!xr) _pitch = 60f;
+            }
+            _scene.AltitudeOffsetKm += _arriveAgl + _scene.GroundHeightAt(dir) - _scene.HeightKm;
+            _arriveT = 12f;
+        }
+
+        /// <summary>After a jump (see GoToPlace): keeps the height above the ground and turns the view once.</summary>
+        void Arrive(float dt)
+        {
+            if (_arriveT <= 0f) return;
+            _arriveT -= dt;
+            double want = _scene.GroundHeightKm + _arriveAgl;
+            if (Math.Abs(want - _scene.HeightKm) > 1e-4) _scene.AltitudeOffsetKm += want - _scene.HeightKm;
+            if (double.IsNaN(_arriveBrg)) return;
+            // The view's forward direction is the track's heading; turn from there to the wanted bearing.
+            float turn = (float)(_arriveBrg - _scene.HeadingDeg);
+            if (XrRunning()) { if (_rig != null) _rig.localRotation = Quaternion.Euler(0f, turn, 0f); }
+            else _yaw = turn;
+            _arriveBrg = double.NaN;
+        }
+
+        /// <summary>Flies to the shown name nearest to where you point (within a few degrees), if there is one.</summary>
+        void GoToPointedName()
+        {
+            Vector3 aim;
+            if (AimDirection(out aim)) GoToPlace(_places.Nearest(_cam.transform.position, aim, 6f));
+        }
+
+        // Desktop: Tab opens a small "go to" box; you type a part of a name and choose with the arrow keys and Enter.
+        bool _gotoOpen, _textHooked, _stickPrev;
+        string _gotoText = "";
+        int _gotoSel;
+        readonly List<int> _gotoHits = new List<int>(12);
+
+        void OnTextInput(char c)
+        {
+            if (!_gotoOpen || c < ' ' || c == 127 || _gotoText.Length >= 30) return;
+            _gotoText += c;
+            _gotoSel = 0;
+            _places.Find(_gotoText, _gotoHits, 10);
+        }
+
+        /// <summary>The keys of the "go to" box. Returns true while the box is open (the flight keys are then off).</summary>
+        bool GoToKeys(Keyboard kb)
+        {
+            if (kb == null) return false;
+            if (!_textHooked)
+            {
+                _textHooked = true;
+                kb.onTextInput += OnTextInput;
+            }
+            if (kb.tabKey.wasPressedThisFrame)
+            {
+                _gotoOpen = !_gotoOpen;
+                _gotoText = "";
+                _gotoSel = 0;
+                _gotoHits.Clear();
+                return _gotoOpen;
+            }
+            if (!_gotoOpen) return false;
+            if (kb.escapeKey.wasPressedThisFrame) _gotoOpen = false;
+            else if (kb.backspaceKey.wasPressedThisFrame && _gotoText.Length > 0)
+            {
+                _gotoText = _gotoText.Substring(0, _gotoText.Length - 1);
+                _gotoSel = 0;
+                _places.Find(_gotoText, _gotoHits, 10);
+            }
+            else if (kb.downArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Min(_gotoSel + 1, Mathf.Max(0, _gotoHits.Count - 1));
+            else if (kb.upArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Max(0, _gotoSel - 1);
+            else if ((kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) && _gotoSel < _gotoHits.Count)
+            {
+                GoToPlace(_gotoHits[_gotoSel]);
+                _gotoOpen = false;
+            }
+            return true;
+        }
+
+        GameObject _gotoPanel;
+        TextMesh _gotoLabel;
+        string _gotoShown;
+        const int GotoRows = 14;
+        const float GotoW = 0.62f;
+
+        /// <summary>
+        /// The "go to" box: a panel in the middle of the view, made like the telemetry panels (a see-through dark
+        /// quad with 3D text fixed to the camera). The keys are read in GoToKeys.
+        /// </summary>
+        void BuildGoto()
+        {
+            float h = GotoRows * HudLine + 0.03f;
+            _gotoPanel = new GameObject("GoTo");
+            _gotoPanel.transform.SetParent(_cam.transform, false);
+            _gotoPanel.transform.localPosition = new Vector3(0f, 0f, HudDistance);
+            Material back = new Material(Resources.Load<Shader>("IssView/Hud"));
+            back.color = new Color(0.03f, 0.04f, 0.06f, 0.85f);
+            back.renderQueue = 3000;
+            GameObject bg = new GameObject("Back");
+            bg.transform.SetParent(_gotoPanel.transform, false);
+            bg.AddComponent<MeshFilter>().sharedMesh = QuadMesh(GotoW, h);
+            MeshRenderer mr = bg.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = back;
+            mr.sortingOrder = 60;                   // above everything else, the telemetry panels included
+            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            mr.receiveShadows = false;
+            _gotoLabel = HudText3D(_gotoPanel.transform, new Vector3(-GotoW * 0.5f + 0.018f, h * 0.5f - 0.014f, -0.002f), Color.white);
+            _gotoLabel.GetComponent<Renderer>().sortingOrder = 70;
+            _gotoPanel.SetActive(false);
+        }
+
+        /// <summary>Shows or hides the "go to" box and writes what you typed and the names found.</summary>
+        void ShowGoto()
+        {
+            if (_gotoPanel == null) return;
+            if (_gotoPanel.activeSelf != _gotoOpen) _gotoPanel.SetActive(_gotoOpen);
+            if (!_gotoOpen) return;
+            _sb.Length = 0;
+            _sb.Append("GO TO:   ").Append(_gotoText).Append("_\n\n");
+            if (_gotoHits.Count == 0) _sb.Append(_gotoText.Length == 0 ? "type a part of a name (efes, petra, ankara ...)" : "no such name").Append('\n');
+            for (int i = 0; i < _gotoHits.Count; i++)
+                _sb.Append(i == _gotoSel ? ">  " : "    ").Append(_places.NameOf(_gotoHits[i])).Append('\n');
+            for (int i = Mathf.Max(1, _gotoHits.Count); i < 10; i++) _sb.Append('\n');
+            _sb.Append("\nUP / DOWN: choose     ENTER: go     ESC: close");
+            string text = _sb.ToString();
+            if (text != _gotoShown)
+            {
+                _gotoShown = text;
+                _gotoLabel.text = text;
+            }
         }
 
         void UpdateHud()
@@ -334,32 +541,20 @@ namespace IssView
             // the ground as it is drawn, so that it reaches the minimum when you are at the bottom.
             double k = Math.Max(0.0, Math.Min(1.0, (s.HeightKm - 50.0) / 250.0));
             double alt = s.HeightKm + (s.AltitudeKm - s.HeightKm) * k;
-            _sb.Append(F(alt, alt < 100.0 ? "0.00" : "0.0")).Append(" km");
-            // Desktop: the height above sea level of the ground under the mouse pointer (the very spot the pointer is
-            // on, found along the line of sight through it - not the point below you).
-            // Headset: the same for the spot in the middle of your view, which is marked by a small dot.
-            if (_cam != null)
-            {
-                double la, lo, gk;
-                if (XrRunning())
-                {
-                    if (s.GroundAlong(_cam.transform.forward, out la, out lo, out gk)) _sb.Append("   aim ").Append(F(gk * 1000.0, "0")).Append(" m");
-                    else _sb.Append("   aim --");
-                }
-                else
-                {
-                    Mouse mouse = Mouse.current;
-                    Vector2 mp = mouse != null ? mouse.position.ReadValue() : new Vector2(-1f, -1f);
-                    if (mp.x >= 0f && mp.y >= 0f && mp.x <= Screen.width && mp.y <= Screen.height)
-                    {
-                        Vector3 dir = _cam.ScreenPointToRay(new Vector3(mp.x, mp.y, 0f)).direction;
-                        if (s.GroundAlong(dir, out la, out lo, out gk)) _sb.Append("   cursor ").Append(F(gk * 1000.0, "0")).Append(" m");
-                        else _sb.Append("   cursor --");
-                    }
-                }
-            }
-            _sb.Append('\n');
-            _sb.Append(s.AlwaysDay ? "ALWAYS DAY" : "REAL DAY / NIGHT");
+            _sb.Append(F(alt, alt < 100.0 ? "0.00" : "0.0")).Append(" km\n");
+            _sb.Append(s.AlwaysDay ? "ALWAYS DAY" : "REAL DAY / NIGHT").Append('\n');
+            // Last row: the ground you point at - under the mouse pointer on the desktop, in the middle of your view
+            // (the small dot) in the headset: that very spot's latitude, longitude and height above sea level, found
+            // along the line of sight - not the values of the point below you.
+            Vector3 aim;
+            double la, lo, gk;
+            if (!AimDirection(out aim)) { }
+            else if (s.GroundAlong(aim, out la, out lo, out gk))
+                _sb.Append(F(Math.Abs(la), "0.000")).Append("\u00B0 ").Append(la >= 0 ? 'N' : 'S').Append("  ")
+                   .Append(F(Math.Abs(lo), "0.000")).Append("\u00B0 ").Append(lo >= 0 ? 'E' : 'W').Append("  ")
+                   .Append(F(gk * 1000.0, "0")).Append(" m");
+            else _sb.Append("--");
+
             string left = _sb.ToString();
             if (_leftValues.text != left) _leftValues.text = left;
 
@@ -375,7 +570,8 @@ namespace IssView
             _sb.Append(s.IsRealPosition ? s.TleSource + ", " + F(s.TleAgeDays, "0.0") + " d old" : "SAMPLE ORBIT - not the real position").Append('\n');
             // What each button does when pressed now.
             _sb.Append(IssMode ? "at the ISS" : "to the ISS").Append("  /  ").Append(s.AlwaysDay ? "real night" : "always day").Append('\n');
-            _sb.Append(_names ? "names off" : "names on").Append("  /  ").Append(InFarView ? "back down" : "far view");
+            _sb.Append(_names ? "names off" : "names on").Append("  /  ").Append(InFarView ? "back down" : "far view").Append('\n');
+            _sb.Append(XrRunning() ? "press: fly to the name you look at" : "TAB: search    F: name under mouse");
             string right = _sb.ToString();
             if (_rightValues.text != right) _rightValues.text = right;
         }
@@ -531,6 +727,7 @@ namespace IssView
             Vector3 right = untilt * _cam.transform.right;
             right.y = 0f;                                           // sliding sideways keeps your height
             right = right.sqrMagnitude > 1e-4f ? right.normalized : Vector3.right;
+            if (forward != 0f || side != 0f || climb != 0f) _arriveT = 0f;     // you fly yourself: the arrival is over
             float f = forward * forward * forward, sd = side * side * side;
             Vector3 move = look * f + right * sd;
             // The motion at rest keeps the direction you last flew in with the stick forward or back (over the
@@ -607,6 +804,12 @@ namespace IssView
                 light = Button(XRNode.RightHand, false);        // B
                 names = Button(XRNode.LeftHand, true);          // X
                 far = Button(XRNode.LeftHand, false);           // Y
+                // Pressing the right stick flies you to the name you are looking at.
+                bool stick = false;
+                InputDevice rh = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+                if (rh.isValid) rh.TryGetFeatureValue(CommonUsages.primary2DAxisClick, out stick);
+                if (stick && !_stickPrev) GoToPointedName();
+                _stickPrev = stick;
             }
             else
             {
@@ -633,8 +836,12 @@ namespace IssView
                 float fwdIn = 0f, side = 0f, climb = 0f;
                 reset = false;
                 light = false;
-                if (kb != null)
+                // While the "go to" box is open the keys go to it, not to the flight.
+                bool typing = GoToKeys(kb);
+                ShowGoto();
+                if (!typing && kb != null)
                 {
+                    if (kb.fKey.wasPressedThisFrame) GoToPointedName();
                     if (kb.wKey.isPressed) fwdIn += 1f;
                     if (kb.sKey.isPressed) fwdIn -= 1f;
                     if (kb.dKey.isPressed) side += 1f;
@@ -677,7 +884,8 @@ namespace IssView
             DateTime now = HoldOrbit();
             PlaceHud();
             _scene.Update(now, _cam.transform.position, dt);
-            _places.Update(_scene.EarthTransform, _cam, _scene.GroundDirection, _scene.HeightKm, dt);
+            Arrive(dt);
+            _places.Update(_scene, _cam, dt);
             _sky.Update(_scene, _cam);
             _hudT += dt;
             if (_hudT >= 0.1f)

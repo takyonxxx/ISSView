@@ -21,6 +21,9 @@ namespace IssView
             public V3d dir;
             public bool pin;        // always shown while in range, even when there are more names than labels
             public bool hist;       // ancient ruins / archaeological site: written in claret red
+            // Where "go to" puts you, for a place with a view of its own: looking along the compass bearing viewBrg
+            // (degrees; NaN = no view of its own), viewUp km above the ground, viewBack km short of the place.
+            public float viewBrg, viewUp, viewBack;
         }
 
         class Label
@@ -50,6 +53,9 @@ namespace IssView
             Place p;
             p.pin = pin;
             p.hist = false;
+            p.viewBrg = float.NaN;
+            p.viewUp = 0f;
+            p.viewBack = 0f;
             p.name = name;
             p.lat = lat;
             p.lon = lon;
@@ -65,6 +71,24 @@ namespace IssView
             Place p = _places[_places.Count - 1];
             p.hist = true;
             _places[_places.Count - 1] = p;
+        }
+
+        /// <summary>Gives the place added last a "go to" view of its own (see Place.viewBrg).</summary>
+        void View(float bearingDeg, float upKm, float backKm)
+        {
+            Place p = _places[_places.Count - 1];
+            p.viewBrg = bearingDeg;
+            p.viewUp = upKm;
+            p.viewBack = backKm;
+            _places[_places.Count - 1] = p;
+        }
+
+        /// <summary>The "go to" view of a place, if it has one of its own.</summary>
+        public bool ViewOf(int place, out float bearingDeg, out float upKm, out float backKm)
+        {
+            Place p = _places[place];
+            bearingDeg = p.viewBrg; upKm = p.viewUp; backKm = p.viewBack;
+            return !float.IsNaN(p.viewBrg);
         }
 
         void FillPlaces()
@@ -103,6 +127,12 @@ namespace IssView
             // ---- Tier 1: seen from far away
             // Ayas (a district of Ankara, 45 km west of the city): always shown while it is in range.
             Add(2, "Aya\u015F", 40.02f, 32.33f, true);
+            // Monument Valley: the middle of its three famous buttes (West Mitten 36.9908 N 110.0962 W, East Mitten
+            // 36.9883 N 110.0699 W, Merrick Butte 36.9806 N 110.0860 W); always shown while it is in range.
+            // "Go to" gives the classic view: from the west (where the visitor centre is), 500 m up, 4 km away,
+            // looking east-north-east with the Mittens left and in the middle and Merrick Butte on the right.
+            Add(2, "Monument Valley", 36.9866f, -110.0840f, true);
+            View(78f, 0.5f, 4f);
             Add(1, "Istanbul", 41.01f, 28.98f); Add(1, "Ankara", 39.93f, 32.86f); Add(1, "London", 51.51f, -0.13f);
             Add(1, "Paris", 48.86f, 2.35f); Add(1, "Berlin", 52.52f, 13.40f); Add(1, "Madrid", 40.42f, -3.70f);
             Add(1, "Rome", 41.90f, 12.50f); Add(1, "Moscow", 55.75f, 37.62f); Add(1, "Cairo", 30.04f, 31.24f);
@@ -230,30 +260,51 @@ namespace IssView
             return tm;
         }
 
+        // Per label, for the frame being laid out: shown?, position, size, distance, and its box in the view (centre
+        // and half size on a plane one unit in front of the camera).
+        readonly bool[] _on = new bool[MaxLabels];
+        readonly Vector3[] _pos = new Vector3[MaxLabels];
+        readonly float[] _size = new float[MaxLabels], _dist = new float[MaxLabels];
+        readonly float[] _bx = new float[MaxLabels], _by = new float[MaxLabels], _bw = new float[MaxLabels], _bh = new float[MaxLabels];
+        readonly List<int> _order = new List<int>(MaxLabels);
+        readonly List<int> _kept = new List<int>(MaxLabels);
+        Comparison<int> _nearFirst;
+
         /// <summary>
         /// Chooses which places to show (twice a second) and places their labels (every frame, the Earth moves).
-        /// up = the direction of the point below you (Earth-fixed), heightKm = your height above the ground.
+        /// A label stands on the real ground of its place (a little above it, more from far away) and is positioned
+        /// in double precision, so it does not tremble when you are close. Where two names would be written over each
+        /// other, only the nearer one is shown.
         /// </summary>
-        public void Update(Transform earth, Camera cam, V3d up, double heightKm, float dt)
+        public void Update(OrbitScene scene, Camera cam, float dt)
         {
-            if (_root == null || earth == null || cam == null) return;
+            if (_root == null || scene == null || scene.EarthTransform == null || cam == null) return;
+            V3d up = scene.GroundDirection;
+            double heightKm = scene.HeightKm;
             _selectT += dt;
             if (_selectT >= 0.5f)
             {
                 _selectT = 0f;
                 Select(up, heightKm);
             }
-            Vector3 camPos = cam.transform.position;
-            Quaternion face = Quaternion.LookRotation(cam.transform.forward, cam.transform.up);
+            Transform ct = cam.transform;
+            Vector3 camPos = ct.position;
+            Quaternion face = Quaternion.LookRotation(ct.forward, ct.up);
+            Quaternion earthRot = scene.EarthTransform.rotation;
+            _order.Clear();
             for (int i = 0; i < _labels.Count; i++)
             {
                 Label l = _labels[i];
+                _on[i] = false;
                 if (l.place < 0) continue;
                 Place p = _places[l.place];
-                Vector3 n = earth.rotation * p.dir.ToUnity();
-                Vector3 pos = earth.position + n * (R + 2f);
+                Vector3 n = earthRot * p.dir.ToUnity();
+                double ground = R + scene.GroundHeightAt(p.dir);
+                float dist = (scene.ToWorld(p.dir * ground) - camPos).magnitude;
+                // 30 m above the ground when you are close, up to 2 km from orbit (clear of the relief around it).
+                Vector3 pos = scene.ToWorld(p.dir * (ground + Mathf.Clamp(dist * 0.004f, 0.03f, 2f)));
                 Vector3 to = pos - camPos;
-                float dist = to.magnitude;
+                dist = Mathf.Max(1e-4f, to.magnitude);
                 // Hide labels at or beyond the horizon (seen too flat to be useful).
                 // From far away the globe is too small for names: they would only pile up on it.
                 bool visible = Visible && heightKm < 5000.0 && Vector3.Dot(-to / dist, n) > 0.10f;
@@ -261,12 +312,114 @@ namespace IssView
                 // Not across the telemetry panels (the text stands on its point: about 0.6 letter heights wide per letter).
                 if (visible && HudMask.Covers(pos + face * new Vector3(0f, 0.6f * size, 0f), 0.3f * p.name.Length * size, 0.7f * size))
                     visible = false;
-                if (l.root.gameObject.activeSelf != visible) l.root.gameObject.SetActive(visible);
+                Vector3 c = visible ? ct.InverseTransformPoint(pos) : Vector3.zero;
+                if (visible && c.z <= 0.01f) visible = false;                   // behind you
                 if (!visible) continue;
-                l.root.SetPositionAndRotation(pos, face);
-                l.root.localScale = new Vector3(size, size, size);
+                _on[i] = true;
+                _pos[i] = pos;
+                _size[i] = size;
+                _dist[i] = dist;
+                _bx[i] = c.x / c.z;
+                _by[i] = (c.y + 0.6f * size) / c.z;
+                _bw[i] = 0.3f * p.name.Length * size / c.z;
+                _bh[i] = 0.6f * size / c.z;
+                _order.Add(i);
+            }
+            // Nearest first; a name whose box touches one that is already kept is left out.
+            if (_nearFirst == null) _nearFirst = (a, b) => _dist[a].CompareTo(_dist[b]);
+            _order.Sort(_nearFirst);
+            _kept.Clear();
+            for (int o = 0; o < _order.Count; o++)
+            {
+                int i = _order[o];
+                for (int k = 0; k < _kept.Count; k++)
+                {
+                    int j = _kept[k];
+                    if (Mathf.Abs(_bx[i] - _bx[j]) < _bw[i] + _bw[j] && Mathf.Abs(_by[i] - _by[j]) < _bh[i] + _bh[j])
+                    {
+                        _on[i] = false;
+                        break;
+                    }
+                }
+                if (_on[i]) _kept.Add(i);
+            }
+            for (int i = 0; i < _labels.Count; i++)
+            {
+                Label l = _labels[i];
+                if (l.place < 0) continue;
+                if (l.root.gameObject.activeSelf != _on[i]) l.root.gameObject.SetActive(_on[i]);
+                if (!_on[i]) continue;
+                l.root.SetPositionAndRotation(_pos[i], face);
+                l.root.localScale = new Vector3(_size[i], _size[i], _size[i]);
             }
         }
+
+        /// <summary>
+        /// The shown name closest to a line of sight (a direction from the camera), if one is within maxDeg of it:
+        /// "the name you are pointing at". Returns the place's number, or -1.
+        /// </summary>
+        public int Nearest(Vector3 camPos, Vector3 worldDir, float maxDeg)
+        {
+            int found = -1;
+            float best = maxDeg;
+            for (int i = 0; i < _labels.Count; i++)
+            {
+                Label l = _labels[i];
+                if (l.place < 0 || !l.root.gameObject.activeSelf) continue;
+                // The middle of the text, not the point it stands on.
+                Vector3 mid = l.root.position + l.root.up * (0.5f * l.root.localScale.y);
+                float ang = Vector3.Angle(worldDir, mid - camPos);
+                if (ang >= best) continue;
+                best = ang;
+                found = l.place;
+            }
+            return found;
+        }
+
+        /// <summary>Lower case without Turkish and other accents, so that "gobekli" finds "Göbekli Tepe".</summary>
+        static string Fold(string text)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                switch (c)
+                {
+                    case '\u00C7': case '\u00E7': c = 'c'; break;
+                    case '\u011E': case '\u011F': c = 'g'; break;
+                    case '\u0130': case '\u0131': case 'I': c = 'i'; break;
+                    case '\u00D6': case '\u00F6': c = 'o'; break;
+                    case '\u015E': case '\u015F': c = 's'; break;
+                    case '\u00DC': case '\u00FC': c = 'u'; break;
+                    default: c = char.ToLowerInvariant(c); break;
+                }
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Places with a word in their name that starts with the text (names that start with it first), at most max. Fills "into" with their
+        /// numbers; NameOf and DirOf give the name and the position of a number.
+        /// </summary>
+        public void Find(string text, List<int> into, int max)
+        {
+            into.Clear();
+            string q = Fold(text ?? "").Trim();
+            if (q.Length == 0) return;
+            for (int pass = 0; pass < 2 && into.Count < max; pass++)
+                for (int i = 0; i < _places.Count && into.Count < max; i++)
+                {
+                    // Only where a word begins: "monu" finds Monument Valley, not Kastamonu.
+                    string name = Fold(_places[i].name);
+                    int at = name.IndexOf(q, StringComparison.Ordinal);
+                    while (at > 0 && char.IsLetterOrDigit(name[at - 1])) at = name.IndexOf(q, at + 1, StringComparison.Ordinal);
+                    if (pass == 0 ? at == 0 : at > 0) into.Add(i);
+                }
+        }
+
+        public string NameOf(int place) { return _places[place].name; }
+        public V3d DirOf(int place) { return _places[place].dir; }
 
         void Select(V3d up, double heightKm)
         {

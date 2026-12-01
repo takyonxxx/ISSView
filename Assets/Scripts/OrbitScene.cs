@@ -51,6 +51,9 @@ namespace IssView
         class Tile
         {
             public int z, x, y, stamp;
+            public long nightKey;           // the city lights tile its material uses (0 = none yet)
+            public MeshRenderer rend;
+            public Color mean;              // average colour of its picture
             public GameObject go;
             public Mesh mesh;
             public Material mat;
@@ -67,6 +70,8 @@ namespace IssView
         readonly List<long> _remove = new List<long>();
         int _stamp, _downloading, _ready, _failed;
         readonly Elevation _dem = new Elevation();
+        readonly NightLights _night = new NightLights();
+        V3d _orbitUp = new V3d(0, 0, 1), _orbitFwd = new V3d(1, 0, 0);
         int _finest = 8;
 
         /// <summary>The imagery tiles get their relief from height tiles 4 zooms coarser: 16 x 16 heights per tile.</summary>
@@ -528,6 +533,8 @@ namespace IssView
             // Free flight: step sideways off the orbit and change height. "Right" of the direction of travel is
             // cross(forward, up) in the (right-handed) Earth-fixed axes.
             double rLen = r.Length;
+            _orbitUp = up;
+            _orbitFwd = fwd;
             if (CrossTrackKm != 0.0 || AlongTrackKm != 0.0 || AltitudeOffsetKm != 0.0)
             {
                 V3d right = V3d.Cross(fwd, up).Normalized;
@@ -582,6 +589,7 @@ namespace IssView
             Shader.SetGlobalVector("_IssEarthCentre", _earth.position);
             Shader.SetGlobalFloat("_IssAlwaysDay", AlwaysDay ? 1f : 0f);
             Shader.SetGlobalFloat("_IssFinestZoom", _finest);
+            Shader.SetGlobalFloat("_IssViewHeight", (float)_heightKm);
             // The point below you in the Earth's own axes: the tiles blend into the next coarser level by their
             // distance from it.
             Vector3 upU = up.ToUnity();
@@ -622,6 +630,66 @@ namespace IssView
                 SelectTiles();
             }
             PumpTiles();
+            PumpNight();
+        }
+
+        /// <summary>
+        /// City lights (real day / night lighting only): gives every shown tile the lights tile that covers it, as
+        /// these arrive. The lights go down to zoom 8; a finer Earth tile uses the part of its zoom 8 ancestor.
+        /// </summary>
+        void PumpNight()
+        {
+            _night.Pump();
+            if (AlwaysDay) return;
+            foreach (KeyValuePair<long, Tile> kv in _tiles)
+            {
+                Tile t = kv.Value;
+                if (t.state != 2 || t.nightKey != 0 || t.mat == null) continue;
+                int zn = Math.Min(t.z, NightLights.MaxZoom), s = t.z - zn, xn = t.x >> s, yn = t.y >> s;
+                Texture2D tex = _night.Get(zn, xn, yn);
+                if (tex == null) continue;
+                t.nightKey = NightLights.Key(zn, xn, yn);
+                _night.AddRef(t.nightKey);
+                float k = 1f / (1 << s);
+                t.mat.SetTexture("_NightTex", tex);
+                t.mat.SetVector("_NightST", new Vector4(k, k, (t.x - (xn << s)) * k, 1f - (t.y - (yn << s) + 1) * k));
+            }
+        }
+
+        // ------------------------------------------------------------------ places
+
+        /// <summary>
+        /// Where a point of the Earth (from its centre, km, Earth-fixed axes) is in the scene, worked out in double
+        /// precision like the tiles (see PlaceTiles), so that it does not tremble when you are close to it.
+        /// </summary>
+        public Vector3 ToWorld(V3d p)
+        {
+            V3d up = _viewUp, fwd = _viewFwd, r = _viewPos;
+            double ux = up.x, uy = up.z, uz = up.y, fx = fwd.x, fy = fwd.z, fz = fwd.y;
+            double rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
+            double tilt = -ViewTiltDeg * Astro.Deg, ct = Math.Cos(tilt), st = Math.Sin(tilt);
+            double dx = p.x - r.x, dy = p.z - r.z, dz = p.y - r.y;
+            double x = dx * rx + dy * ry + dz * rz, y = dx * ux + dy * uy + dz * uz, z = dx * fx + dy * fy + dz * fz;
+            return new Vector3((float)x, (float)(y * ct - z * st), (float)(y * st + z * ct));
+        }
+
+        /// <summary>Height of the ground above sea level (km) at a point of the globe, as far as height data is loaded.</summary>
+        public double GroundHeightAt(V3d dir) { return _dem.HeightKm(dir.Normalized); }
+
+        /// <summary>
+        /// Free flight to a place: puts you backKm short of the point above it (seen along the direction of travel),
+        /// so that the place lies ahead of you. Your height is left as it is.
+        /// The position is kept as a sideways and a forward step from the station's orbit: sideways first, by the
+        /// angle a about the direction of travel, then forward by the angle b.
+        /// </summary>
+        public void GoTo(V3d place, double backKm)
+        {
+            V3d p = place.Normalized, u0 = _orbitUp, f0 = _orbitFwd, r0 = V3d.Cross(f0, u0).Normalized;
+            double b = Math.Asin(Math.Max(-1.0, Math.Min(1.0, V3d.Dot(p, f0))));
+            double a = Math.Atan2(V3d.Dot(p, r0), V3d.Dot(p, u0));
+            CrossTrackKm = a * 6371.0;
+            AlongTrackKm = b * 6371.0 - backKm;
+            if (CrossTrackKm == 0.0 && AlongTrackKm == 0.0) AlongTrackKm = 1e-6;       // "on the orbit" means ISS mode
         }
 
         // ------------------------------------------------------------------ tiles
@@ -693,6 +761,12 @@ namespace IssView
         /// hundred metres above it. So it is worked out here in double precision, tile by tile.
         /// r = your position, up / fwd = the viewer frame's axes (all Earth-fixed), q = the same frame as a rotation.
         /// </summary>
+        bool Shown(int z, int x, int y)
+        {
+            Tile c;
+            return _tiles.TryGetValue(Key(z, x, y), out c) && c.state == 2;
+        }
+
         void PlaceTiles(V3d r, V3d up, V3d fwd, Quaternion q)
         {
             // The viewer frame in Unity's axes (Y and Z swapped): right = cross(up, forward).
@@ -703,6 +777,15 @@ namespace IssView
             {
                 Tile t = kv.Value;
                 if (t.state != 2 || t.go == null) continue;
+                // A tile whose four quarters are all shown by finer tiles is not drawn at all. (Two levels of
+                // detail have different shapes; drawn on top of each other, parts of the coarser one would stick
+                // out around the finer one. Where only some quarters are there - at the edge of the finer level -
+                // the finer tiles have taken the coarser shape, see the Earth shader.)
+                bool covered = t.z >= BaseZoom + 2 && t.z < FinestZoom
+                               && Shown(t.z + 1, t.x * 2, t.y * 2) && Shown(t.z + 1, t.x * 2 + 1, t.y * 2)
+                               && Shown(t.z + 1, t.x * 2, t.y * 2 + 1) && Shown(t.z + 1, t.x * 2 + 1, t.y * 2 + 1);
+                if (t.rend != null && t.rend.enabled == covered) t.rend.enabled = !covered;
+                if (covered) continue;
                 double dx = t.origin.x - r.x, dy = t.origin.z - r.z, dz = t.origin.y - r.y;      // Unity axes
                 double x = dx * rx + dy * ry + dz * rz;
                 double y = dx * ux + dy * uy + dz * uz;
@@ -971,25 +1054,21 @@ namespace IssView
 
         void Show(Tile t, byte[] jpg)
         {
-            // The finest levels are looked at before they are shown (see NoImagery), so they are kept readable until then.
-            bool check = t.z > SureZoom;
+            // The picture is looked at before it is shown (see Survey), so it is kept readable until then.
             Texture2D tex = new Texture2D(2, 2, TextureFormat.RGB24, true);
-            if (!tex.LoadImage(jpg, !check))
+            if (!tex.LoadImage(jpg, false))
             {
                 Kill(tex);
                 Fail(t);
                 return;
             }
-            if (check)
+            if (Survey(tex, out t.mean) && t.z > SureZoom)
             {
-                if (NoImagery(tex))
-                {
-                    Kill(tex);
-                    t.state = 4;
-                    return;
-                }
-                tex.Apply(true, true);
+                Kill(tex);
+                t.state = 4;
+                return;
             }
+            tex.Apply(true, true);
             tex.wrapMode = TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Trilinear;
             // Sharp towards the horizon too (the ground is mostly seen at a slant).
@@ -1000,10 +1079,23 @@ namespace IssView
             t.mat = new Material(_earthShader);
             t.mat.mainTexture = tex;
             t.mat.SetVector("_TileCentre", t.origin.ToUnity());
+            // The colour cliffs are drawn in: the average colour of the country around, taken from the tile of zoom
+            // 12 (about 10 km wide) that this one lies in, or the coarsest finer one that is shown.
+            Color rock = t.mean;
+            for (int za = Math.Min(12, t.z); za < t.z; za++)
+            {
+                Tile a;
+                int sh = t.z - za;
+                if (!_tiles.TryGetValue(Key(za, t.x >> sh, t.y >> sh), out a) || a.state != 2) continue;
+                rock = a.mean;
+                break;
+            }
+            t.mat.SetColor("_RockColor", rock);
             t.mat.SetFloat("_Zoom", t.z);
             t.mat.SetFloat("_MorphRadius", ZoomRadiusKm(t.z));
             t.mat.renderQueue = 1100 + FinestZoom - t.z;  // finer zoom is drawn first and keeps its pixels (stencil)
             t.go = MeshObject(_tileRoot, "Tile " + t.z + "/" + t.x + "/" + t.y, t.mesh, t.mat);
+            t.rend = t.go.GetComponent<MeshRenderer>();
             // Out of sight until PlaceTiles puts it in its place (on the next frame at the latest).
             t.go.transform.localPosition = new Vector3(0f, -1e7f, 0f);
             t.state = 2;
@@ -1011,23 +1103,37 @@ namespace IssView
         }
 
         /// <summary>
-        /// Where the imagery does not go as fine as the zoom asked for, the service sends a grey picture with a
-        /// "no data" text instead of an error. True if the picture has no colour at all (every sampled pixel is grey);
-        /// the tile is then left out. Real ground that happens to be pure grey only loses one level of sharpness.
+        /// Looks at a tile's picture (every 8th pixel): gives its average colour, and returns true if it has no colour
+        /// at all (every sampled pixel is grey). Where the imagery does not go as fine as the zoom asked for, the
+        /// service sends such a grey picture with a "no data" text instead of an error; a tile of the finest levels
+        /// is then left out. Real ground that happens to be pure grey only loses one level of sharpness.
         /// </summary>
-        static bool NoImagery(Texture2D tex)
+        static bool Survey(Texture2D tex, out Color mean)
         {
+            mean = new Color(0.5f, 0.5f, 0.5f, 1f);
             int w = tex.width, h = tex.height;
             if (w < 64 || h < 64) return true;
             Color32[] px = tex.GetPixels32();
+            bool grey = true;
+            long r = 0, g = 0, b = 0, count = 0;
             for (int y = 4; y < h; y += 8)
                 for (int x = 4; x < w; x += 8)
                 {
                     Color32 c = px[y * w + x];
+                    r += c.r; g += c.g; b += c.b; count++;
                     int hi = Math.Max(c.r, Math.Max(c.g, c.b)), lo = Math.Min(c.r, Math.Min(c.g, c.b));
-                    if (hi - lo > 12) return false;
+                    if (hi - lo > 12) grey = false;
                 }
-            return true;
+            if (count > 0) mean = new Color(r / (255f * count), g / (255f * count), b / (255f * count), 1f);
+            return grey;
+        }
+
+        /// <summary>The point of a relief tile's grid (grid step i, j; may lie one step outside the tile), from the Earth's centre.</summary>
+        static V3d GridPoint(Tile t, Elevation dem, int i, int j)
+        {
+            int n = 1 << t.z;
+            double lat = TileLat((t.y + (double)j / DemGrid) / n), lon = (t.x + (double)i / DemGrid) / n * 360.0 - 180.0;
+            return Astro.DirFromLatLon(lat, lon) * ((double)R + dem.Pixel(t.z - DemShift, t.x * DemGrid + i, t.y * DemGrid + j));
         }
 
         /// <summary>
@@ -1052,6 +1158,7 @@ namespace IssView
             Vector2[] morph = relief ? new Vector2[v.Length] : null;
             float[] h = new float[grid];
             V3d[] dir = new V3d[grid];
+            Vector3[] nrm = new Vector3[v.Length];
             for (int j = 0; j <= g; j++)
             {
                 double lat = TileLat((t.y + (double)j / g) / n);
@@ -1077,6 +1184,17 @@ namespace IssView
                     }
                     dir[k] = Astro.DirFromLatLon(lat, lon);
                     v[k] = (dir[k] * ((double)R + h[k]) - t.origin).ToUnity();
+                    // The surface normal, from the heights one grid step to each side. These are read across the
+                    // tile's edge too, so neighbouring tiles get the same normal along their shared edge (normals
+                    // worked out from the tile's own triangles would not, and the shading would show every tile).
+                    V3d nv = dir[k];
+                    if (relief)
+                    {
+                        V3d c2 = V3d.Cross(GridPoint(t, dem, i + 1, j) - GridPoint(t, dem, i - 1, j),
+                                           GridPoint(t, dem, i, j + 1) - GridPoint(t, dem, i, j - 1)).Normalized;
+                        if (c2.Length > 0.5) nv = V3d.Dot(c2, dir[k]) < 0.0 ? c2 * -1.0 : c2;
+                    }
+                    nrm[k] = nv.ToUnity();
                     uv[k] = new Vector2((float)i / g, 1f - (float)j / g);
                 }
             }
@@ -1103,6 +1221,7 @@ namespace IssView
                         v[dst] = (dir[src] * ((double)R + h[src] - drop) - t.origin).ToUnity();
                         uv[dst] = uv[src];
                         morph[dst] = morph[src];
+                        nrm[dst] = nrm[src];
                         if (s == g) continue;
                         int src2 = e == 0 ? s + 1 : e == 1 ? g * row + s + 1 : e == 2 ? (s + 1) * row : (s + 1) * row + g;
                         int dst2 = dst + 1;
@@ -1118,6 +1237,7 @@ namespace IssView
             if (relief) m.uv2 = morph;
             m.triangles = tri;
             m.RecalculateBounds();
+            m.normals = nrm;                        // the shader tells cliffs from flat ground by them
             return m;
         }
 
@@ -1138,6 +1258,7 @@ namespace IssView
             }
             if (t.state == 2) _ready--;
             if (t.state == 3) _failed--;
+            if (t.nightKey != 0) _night.Release(t.nightKey);
             Kill(t.go);
             Kill(t.mesh);
             Kill(t.mat);

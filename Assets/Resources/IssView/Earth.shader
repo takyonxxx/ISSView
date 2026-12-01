@@ -20,6 +20,9 @@ Shader "IssView/Earth"
         _Zoom ("Tile zoom", Float) = 3
         _MorphRadius ("Ground radius of this level (km)", Float) = 1000000
         _TileCentre ("Origin of the mesh from the Earth's centre (km)", Vector) = (0, 0, 0, 0)
+        _RockColor ("Colour of the country around (for cliffs)", Color) = (0.5, 0.5, 0.5, 1)
+        _NightTex ("City lights (night side)", 2D) = "black" {}
+        _NightST ("Part of the city lights picture this tile covers", Vector) = (1, 1, 0, 0)
     }
     SubShader
     {
@@ -40,6 +43,7 @@ Shader "IssView/Earth"
             #pragma vertex vert
             #pragma fragment frag
             #pragma multi_compile_instancing
+            #pragma target 3.0
             #include "UnityCG.cginc"
 
             sampler2D _MainTex;
@@ -55,10 +59,17 @@ Shader "IssView/Earth"
             // A tile's vertices are measured from the tile's own centre, not from the centre of the Earth (6371 km
             // away, where a float only resolves half a metre: the ground would tremble when you are close to it).
             float4 _TileCentre;
+            float _IssViewHeight;       // your height above the 6371 km sphere (km)
+            fixed4 _RockColor;
+            // City lights on the night side: a tile of NASA's "Earth at Night" picture (black until it is loaded).
+            // A fine tile uses a part of a coarser lights tile: scale in xy, offset in zw.
+            sampler2D _NightTex;
+            float4 _NightST;
 
             struct appdata
             {
                 float4 vertex : POSITION;
+                float3 normal : NORMAL;
                 float2 texcoord : TEXCOORD0;
                 float2 texcoord1 : TEXCOORD1;   // x = how much higher the next coarser level's surface is here (km)
                 UNITY_VERTEX_INPUT_INSTANCE_ID
@@ -70,6 +81,7 @@ Shader "IssView/Earth"
                 float2 uv : TEXCOORD0;
                 float3 wpos : TEXCOORD1;
                 float dist : TEXCOORD2;     // distance along the view axis (km)
+                float3 wnrm : TEXCOORD3;    // surface normal (smooth over the mesh)
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -87,7 +99,16 @@ Shader "IssView/Earth"
                 o.uv = TRANSFORM_TEX(i.texcoord, _MainTex);
                 o.wpos = mul(unity_ObjectToWorld, i.vertex).xyz;
                 o.dist = o.pos.w;
+                o.wnrm = UnityObjectToWorldNormal(i.normal);
                 return o;
+            }
+
+            // Smooth random value along a line (for the rock layers of a cliff).
+            float layer(float x)
+            {
+                float k = floor(x), f = frac(x);
+                f = f * f * (3.0 - 2.0 * f);
+                return lerp(frac(sin(k * 127.1) * 43758.5453), frac(sin((k + 1.0) * 127.1) * 43758.5453), f);
             }
 
             fixed4 frag(v2f i, out float depth : SV_Depth) : SV_Target
@@ -105,7 +126,35 @@ Shader "IssView/Earth"
                 float day = max(smoothstep(-0.10, 0.14, ndl), _IssAlwaysDay);
                 ndl = lerp(ndl, 1.0, _IssAlwaysDay);
                 float3 c = tex2D(_MainTex, i.uv).rgb * _Color.rgb;
-                float3 col = c * (0.55 + 0.45 * saturate(ndl)) * day * 1.15 + (c * 0.025 + float3(0.0, 0.002, 0.007)) * (1.0 - day);
+                // Cliffs. The imagery is taken from straight above, so a steep wall has almost no picture of its own:
+                // the few pixels along its top edge get smeared down it in long streaks. On a wall (steeper than
+                // about 40 degrees, fully from 60) the smear is replaced by the colour of the spot (a blurred sample,
+                // brightened where it is in shadow) with horizontal rock layers drawn by height above sea level, as
+                // on real rock faces, and with light and shade from the Sun.
+                // The slope comes from the mesh's smooth normals (per triangle it would show the triangles).
+                float3 wn = dot(i.wnrm, i.wnrm) > 1e-8 ? normalize(i.wnrm) : n;     // (a skirt's lower edge has no normal)
+                float cosSlope = abs(dot(wn, n));
+                float cliff = 1.0 - smoothstep(0.50, 0.77, cosSlope);       // from 40 degrees, fully from 60
+                // Height of this point above sea level: you are at the origin, _IssViewHeight up; the last term is
+                // the curve of the Earth. (Not from the Earth's centre: floats are too coarse 6371 km out.)
+                float3 upHere = -normalize(_IssEarthCentre.xyz);
+                float hRel = dot(i.wpos, upHere);
+                float h = _IssViewHeight + hRel + max(0.0, dot(i.wpos, i.wpos) - hRel * hRel) / (2.0 * (6371.0 + _IssViewHeight));
+                // The colour of the rock: mostly the average colour of the country around (_RockColor; the wall's
+                // own pixels are its shadow and its rim, usually the wrong colour), a little of the blurred picture
+                // for variation; not darker than a lit rock face would be.
+                float3 rock = lerp(tex2Dbias(_MainTex, float4(i.uv, 0.0, 4.0)).rgb * _Color.rgb, _RockColor.rgb, 0.75);
+                float lum = dot(rock, float3(0.30, 0.59, 0.11));
+                rock *= clamp(0.30 / max(lum, 0.02), 1.0, 3.0);
+                // Layers of uneven thickness (about 30, 10 and 3 m), no ruled lines.
+                rock *= 0.66 + 0.34 * layer(h * 33.0) + 0.20 * layer(h * 95.0 + 3.1) + 0.12 * layer(h * 310.0 + 9.7);
+                // Light and shade on the faces, from the real direction of the Sun while it is above the horizon.
+                float sunUp = saturate(dot(n, _IssSunDir.xyz) * 4.0);
+                rock *= lerp(1.0, 0.72 + 0.42 * saturate(dot(wn, _IssSunDir.xyz)), sunUp);
+                c = lerp(c, rock, cliff);
+                float3 lights = tex2D(_NightTex, i.uv * _NightST.xy + _NightST.zw).rgb;
+                lights = lights * lights * 2.2;         // lifts the lights out of the picture's dark blue ground
+                float3 col = c * (0.55 + 0.45 * saturate(ndl)) * day * 1.15 + (c * 0.025 + float3(0.0, 0.002, 0.007) + lights) * (1.0 - day);
                 // Air between you and the ground: a slight blue-grey veil that grows with the slant of the view, and a
                 // pale, almost white-blue haze right at the limb (it meets the glow drawn by the atmosphere shell).
                 float slant = 1.0 - saturate(dot(n, v));
