@@ -556,15 +556,39 @@ namespace IssView
             double rLen = r.Length;
             _orbitUp = up;
             _orbitFwd = fwd;
+            if (_moveSet && _viewValid)
+            {
+                if (!_free)
+                {
+                    _free = true;
+                    _freeUp = _viewUp;
+                    _freeFwd = _viewFwd;
+                }
+                V3d vr = V3d.Cross(_freeFwd, _freeUp).Normalized;
+                V3d nu = (_freeUp + (vr * _moveRight + _freeFwd * _moveForward) * (1.0 / 6371.0)).Normalized;
+                // Carry the forward direction along: what is left of it once the part along the new "up" is taken out.
+                _freeFwd = (_freeFwd - nu * V3d.Dot(_freeFwd, nu)).Normalized;
+                _freeUp = nu;
+                if (CrossTrackKm == 0.0 && AlongTrackKm == 0.0) AlongTrackKm = 1e-6;     // no longer "on the orbit"
+            }
+            CancelMove();
             if (CrossTrackKm != 0.0 || AlongTrackKm != 0.0 || AltitudeOffsetKm != 0.0)
             {
-                V3d right = V3d.Cross(fwd, up).Normalized;
-                double a = CrossTrackKm / 6371.0, b = AlongTrackKm / 6371.0;
-                up = (up * Math.Cos(a) + right * Math.Sin(a)).Normalized;
-                fwd = (fwd - up * V3d.Dot(fwd, up)).Normalized;
-                V3d up2 = (up * Math.Cos(b) + fwd * Math.Sin(b)).Normalized;
-                fwd = (fwd * Math.Cos(b) - up * Math.Sin(b)).Normalized;
-                up = up2;
+                if (_free)
+                {
+                    up = _freeUp;
+                    fwd = _freeFwd;
+                }
+                else
+                {
+                    V3d right = V3d.Cross(fwd, up).Normalized;
+                    double a = CrossTrackKm / 6371.0, b = AlongTrackKm / 6371.0;
+                    up = (up * Math.Cos(a) + right * Math.Sin(a)).Normalized;
+                    fwd = (fwd - up * V3d.Dot(fwd, up)).Normalized;
+                    V3d up2 = (up * Math.Cos(b) + fwd * Math.Sin(b)).Normalized;
+                    fwd = (fwd * Math.Cos(b) - up * Math.Sin(b)).Normalized;
+                    up = up2;
+                }
                 rLen = Math.Max(6371.0 + MinAltitudeKm, Math.Min(6371.0 + MaxAltitudeKm, rLen + AltitudeOffsetKm));
                 r = up * rLen;
             }
@@ -607,6 +631,7 @@ namespace IssView
             _viewPos = r;
             _viewUp = up;
             _viewFwd = fwd;
+            _viewValid = true;
 
             V3d sunE = Astro.EciToEcef(Astro.SunEci(jd), gmst);
             Vector3 sunW = (q * sunE.ToUnity()).normalized;
@@ -727,12 +752,55 @@ namespace IssView
         /// </summary>
         public void GoTo(V3d place, double backKm)
         {
+            EndFreeFlight();
+            SolveOffsets(place, backKm);
+        }
+
+        /// <summary>Sets the sideways and forward steps from the orbit that put you above a point of the globe.</summary>
+        void SolveOffsets(V3d place, double backKm)
+        {
             V3d p = place.Normalized, u0 = _orbitUp, f0 = _orbitFwd, r0 = V3d.Cross(f0, u0).Normalized;
             double b = Math.Asin(Math.Max(-1.0, Math.Min(1.0, V3d.Dot(p, f0))));
             double a = Math.Atan2(V3d.Dot(p, r0), V3d.Dot(p, u0));
             CrossTrackKm = a * 6371.0;
             AlongTrackKm = b * 6371.0 - backKm;
             if (CrossTrackKm == 0.0 && AlongTrackKm == 0.0) AlongTrackKm = 1e-6;       // "on the orbit" means ISS mode
+        }
+
+        double _moveRight, _moveForward;
+        bool _moveSet, _viewValid;
+        // Free flight: where you are (the direction of the point below you) and which way the scene's +Z points,
+        // both in the Earth's own axes. Kept as they are, not as steps from the orbit: those two angles are like
+        // longitude and latitude, with a pole 10 000 km ahead of the station where the direction "forward" is
+        // undefined - flying on through it made the view spin and tremble.
+        bool _free;
+        V3d _freeUp, _freeFwd;
+
+        /// <summary>
+        /// Free flight: move over the ground by so many km to your right and ahead, in the axes you see (the scene's
+        /// +X and +Z). The step is taken from the point you are above now, in exactly that direction; your forward
+        /// direction is carried along with you (kept level, not turned).
+        /// From the first call on you are held against the Earth: the station's own motion no longer carries you.
+        /// Call it every frame of free flight with the drift you want; EndFreeFlight or GoTo ends it.
+        /// </summary>
+        public void MoveKm(double rightKm, double forwardKm)
+        {
+            _moveRight += rightKm;
+            _moveForward += forwardKm;
+            _moveSet = true;
+        }
+
+        void CancelMove()
+        {
+            _moveRight = _moveForward = 0.0;
+            _moveSet = false;
+        }
+
+        /// <summary>Back to a position given by the orbit (going back to the station, flying to a place).</summary>
+        public void EndFreeFlight()
+        {
+            CancelMove();
+            _free = false;
         }
 
         // ------------------------------------------------------------------ tiles

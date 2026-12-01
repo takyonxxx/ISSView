@@ -13,6 +13,7 @@ namespace IssView.EditorTools
     class QuestManifest : IPostGenerateGradleAndroidProject
     {
         const string Feature = "com.oculus.feature.BOUNDARYLESS_APP";
+        const string Keyboard = "oculus.software.overlay_keyboard";
 
         public int callbackOrder { get { return 10000; } }
 
@@ -21,11 +22,14 @@ namespace IssView.EditorTools
             string file = Path.Combine(path, "src/main/AndroidManifest.xml");
             if (!File.Exists(file)) return;
             string xml = File.ReadAllText(file);
-            if (xml.Contains(Feature)) return;
+            string add = "";
+            if (!xml.Contains(Feature)) add += "  <uses-feature android:name=\"" + Feature + "\" android:required=\"true\" />\n";
+            // Lets the app show the headset's own keyboard over the scene (the "go to" box, left stick pressed).
+            if (!xml.Contains(Keyboard)) add += "  <uses-feature android:name=\"" + Keyboard + "\" android:required=\"false\" />\n";
+            if (add.Length == 0) return;
             int at = xml.LastIndexOf("</manifest>");
             if (at < 0) return;
-            xml = xml.Substring(0, at) + "  <uses-feature android:name=\"" + Feature + "\" android:required=\"true\" />\n" + xml.Substring(at);
-            File.WriteAllText(file, xml);
+            File.WriteAllText(file, xml.Substring(0, at) + add + xml.Substring(at));
         }
     }
 }

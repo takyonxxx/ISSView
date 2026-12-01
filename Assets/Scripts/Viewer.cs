@@ -228,6 +228,7 @@ namespace IssView
             _arriveT = 0f;
             if (_rig != null) _rig.localRotation = Quaternion.identity;
             _scene.TimeOffsetSeconds = 0.0;
+            _scene.EndFreeFlight();
             _scene.AlongTrackKm = 0.0;
             _scene.CrossTrackKm = 0.0;
             _scene.AltitudeOffsetKm = 0.0;
@@ -615,26 +616,93 @@ namespace IssView
             }
             else if (kb.downArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Min(_gotoSel + 1, Mathf.Max(0, GotoCount - 1));
             else if (kb.upArrowKey.wasPressedThisFrame) _gotoSel = Mathf.Max(0, _gotoSel - 1);
-            else if ((kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) && _gotoSel < GotoCount)
+            else if (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame) GotoEnter();
+            return true;
+        }
+
+        /// <summary>
+        /// Takes the chosen row of the "go to" list: flies to that place, or (last row of the own list) asks the
+        /// world search for what was typed.
+        /// </summary>
+        void GotoEnter()
+        {
+            if (_gotoSel >= GotoCount) return;
+            if (_gotoOnline)
             {
-                if (_gotoOnline)
+                double la, lo;
+                FoundPlace f = _gotoFound[_gotoSel];
+                if (double.TryParse(f.lat, NumberStyles.Float, Inv, out la) && double.TryParse(f.lon, NumberStyles.Float, Inv, out lo))
                 {
-                    double la, lo;
-                    FoundPlace f = _gotoFound[_gotoSel];
-                    if (double.TryParse(f.lat, NumberStyles.Float, Inv, out la) && double.TryParse(f.lon, NumberStyles.Float, Inv, out lo))
-                    {
-                        GoToLatLon(la, lo);
-                        _gotoOpen = false;
-                    }
-                }
-                else if (_gotoSel < _gotoHits.Count)
-                {
-                    GoToPlace(_gotoHits[_gotoSel]);
+                    GoToLatLon(la, lo);
                     _gotoOpen = false;
                 }
-                else GotoSearchWorld();
             }
-            return true;
+            else if (_gotoSel < _gotoHits.Count)
+            {
+                GoToPlace(_gotoHits[_gotoSel]);
+                _gotoOpen = false;
+            }
+            else GotoSearchWorld();
+        }
+
+        // Headset: pressing the LEFT stick opens the same "go to" box and the headset's own (system) keyboard. What
+        // you type there appears in the box and the list follows it; when the keyboard is closed, the right stick
+        // (up / down) chooses a row and the right trigger takes it. Pressing the left stick again closes the box.
+        TouchScreenKeyboard _vrKeys;
+        bool _lClickPrev, _vrStepPrev, _vrPickPrev;
+
+        /// <summary>The "go to" box in the headset. Returns true while it is open (flying is then off).</summary>
+        bool GoToHeadset(Vector2 rightStick)
+        {
+            GotoSearchDone();
+            bool click = false, trigger = false;
+            InputDevice lh = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand), rh = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+            if (lh.isValid) lh.TryGetFeatureValue(CommonUsages.primary2DAxisClick, out click);
+            if (rh.isValid) rh.TryGetFeatureValue(CommonUsages.triggerButton, out trigger);
+            if (click && !_lClickPrev)
+            {
+                if (_gotoOpen)
+                {
+                    _gotoOpen = false;
+                    if (_vrKeys != null) _vrKeys.active = false;
+                    _vrKeys = null;
+                }
+                else
+                {
+                    _gotoOpen = true;
+                    _gotoText = "";
+                    _gotoHits.Clear();
+                    GotoTyped();
+                    _vrKeys = TouchScreenKeyboard.isSupported
+                        ? TouchScreenKeyboard.Open("", TouchScreenKeyboardType.Default, false, false, false, false, "Place name")
+                        : null;
+                    if (_vrKeys == null) _gotoNote = "the headset's keyboard is not available";
+                }
+            }
+            _lClickPrev = click;
+            if (!_gotoOpen) return false;
+            if (_vrKeys != null)
+            {
+                string typed = _vrKeys.text ?? "";
+                if (typed.Length > 40) typed = typed.Substring(0, 40);
+                if (typed != _gotoText)
+                {
+                    _gotoText = typed;
+                    GotoTyped();
+                }
+                // Closed (done, cancelled or it lost the focus): keep the list to choose from, unless nothing was typed.
+                if (_vrKeys.status != TouchScreenKeyboard.Status.Visible)
+                {
+                    _vrKeys = null;
+                    if (_gotoText.Trim().Length == 0) _gotoOpen = false;
+                }
+            }
+            int step = rightStick.y > 0.6f ? -1 : rightStick.y < -0.6f ? 1 : 0;
+            if (step != 0 && !_vrStepPrev) _gotoSel = Mathf.Clamp(_gotoSel + step, 0, Mathf.Max(0, GotoCount - 1));
+            _vrStepPrev = step != 0;
+            if (trigger && !_vrPickPrev && _vrKeys == null) GotoEnter();
+            _vrPickPrev = trigger;
+            return _gotoOpen;
         }
 
         GameObject _gotoPanel;
@@ -704,7 +772,8 @@ namespace IssView
             }
             if (_gotoNote.Length > 0) { _sb.Append(_gotoNote).Append('\n'); rows++; }
             for (int i = rows; i < 10; i++) _sb.Append('\n');
-            _sb.Append("\nUP / DOWN: choose     ENTER: go     ESC: close");
+            _sb.Append(XrRunning() ? "\nRIGHT STICK: choose     TRIGGER: go     LEFT STICK PRESS: close"
+                                   : "\nUP / DOWN: choose     ENTER: go     ESC: close");
             string text = _sb.ToString();
             if (text != _gotoShown)
             {
@@ -908,8 +977,7 @@ namespace IssView
             double height = Math.Max(OrbitScene.MinAltitudeKm, _scene.HeightKm - _scene.GroundHeightKm);
             double kmPerPixel = height * 2.0 * Math.Tan(_cam.fieldOfView * 0.5 * Mathf.Deg2Rad) / Math.Max(200, Screen.height);
             Vector3 move = (right * -dx + ahead * -dy) * (float)kmPerPixel;
-            _scene.AlongTrackKm += move.z;
-            _scene.CrossTrackKm += move.x;
+            _scene.MoveKm(move.x, move.z);
         }
 
         void Fly(float forward, float side, float climb, float dt, bool steer = true)
@@ -932,19 +1000,20 @@ namespace IssView
                 Vector2 h = new Vector2(look.x, look.z);
                 if (h.sqrMagnitude > 0.01f) _driftDir = h.normalized * Mathf.Sign(forward);
             }
-            // The clock carries you along the station's track at orbital speed. Replace that by the same speed in
-            // your own direction: add the difference between the two.
+            // At rest you drift at orbital speed in your own direction (see MoveKm: the station's motion itself does
+            // not carry you in free flight).
             double carry = _scene.GroundSpeedKmS * DriftFactor * dt;
-            _scene.AlongTrackKm += (_driftDir.y - 1f) * carry;
-            _scene.CrossTrackKm += _driftDir.x * carry;
             // Never slower than 0.15 km/s at full stick, so you can still move around near the ground - but slower
             // again within about a kilometre of it (down to 20 m/s), where 150 m/s is far too fast to look at anything.
             // Never faster than about a quarter of the way round the globe in three seconds.
             double agl = Math.Max(0.0, _scene.HeightKm - _scene.GroundHeightKm);
             double slowest = Math.Max(0.02, Math.Min(0.15, agl * 0.12));
             double speed = Math.Max(slowest, Math.Min(3500.0, MaxFlySpeedKmS * (height / 420.0)));
-            _scene.AlongTrackKm += move.z * speed * dt;
-            _scene.CrossTrackKm += move.x * speed * dt;
+            // On the station's own track, going its way and with the sticks at rest, the orbit itself moves you (ISS
+            // mode must stay exactly on the orbit). In every other case you move over the ground in the axes you see.
+            bool onTrack = _scene.AlongTrackKm == 0.0 && _scene.CrossTrackKm == 0.0 && _driftDir.x == 0f && _driftDir.y == 1f
+                           && move.x == 0f && move.z == 0f;
+            if (!onTrack) _scene.MoveKm(_driftDir.x * carry + move.x * speed * dt, _driftDir.y * carry + move.z * speed * dt);
             _scene.WarpRate = new Vector2(move.x, move.z).magnitude * speed / 7.66;
             // The vertical part of the line of sight changes your height. The speed is proportional to the height,
             // so flying down towards a place slows down as you get closer instead of hitting the ground.
@@ -999,24 +1068,36 @@ namespace IssView
                 Quaternion hr;
                 if (HeadPose(out hp, out hr)) _cam.transform.SetLocalPositionAndRotation(hp, hr);
                 Vector2 ls = Stick(XRNode.LeftHand), rs = Stick(XRNode.RightHand);
-                // Left stick: the dominant axis only, so that turning does not change your height and the other way round.
-                bool lsTurn = Mathf.Abs(ls.x) > Mathf.Abs(ls.y);
-                if (lsTurn && _snapArmed && Mathf.Abs(ls.x) > 0.7f)
-                {
-                    _rig.Rotate(0f, Mathf.Sign(ls.x) * 30f, 0f, UnityEngine.Space.World);
-                    _snapArmed = false;
-                }
-                else if (Mathf.Abs(ls.x) < 0.3f) _snapArmed = true;
-                Fly(Dead(rs.y, 0.2f), Dead(rs.x, 0.25f), lsTurn ? 0f : Dead(ls.y, 0.25f), dt);
-                reset = Button(XRNode.RightHand, true);         // A
-                light = Button(XRNode.RightHand, false);        // B
-                names = Button(XRNode.LeftHand, true);          // X
-                far = Button(XRNode.LeftHand, false);           // Y
-                // Pressing the right stick flies you to the name you are looking at.
+                // The "go to" box (left stick pressed): while it is open the sticks choose in its list, you do not fly.
+                bool typing = GoToHeadset(rs);
+                ShowGoto();
                 bool stick = false;
                 InputDevice rh = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
                 if (rh.isValid) rh.TryGetFeatureValue(CommonUsages.primary2DAxisClick, out stick);
-                if (stick && !_stickPrev) GoToPointedName();
+                if (typing)
+                {
+                    Fly(0f, 0f, 0f, dt);
+                    reset = false;
+                    light = false;
+                }
+                else
+                {
+                    // Left stick: the dominant axis only, so that turning does not change your height and the other way round.
+                    bool lsTurn = Mathf.Abs(ls.x) > Mathf.Abs(ls.y);
+                    if (lsTurn && _snapArmed && Mathf.Abs(ls.x) > 0.7f)
+                    {
+                        _rig.Rotate(0f, Mathf.Sign(ls.x) * 30f, 0f, UnityEngine.Space.World);
+                        _snapArmed = false;
+                    }
+                    else if (Mathf.Abs(ls.x) < 0.3f) _snapArmed = true;
+                    Fly(Dead(rs.y, 0.2f), Dead(rs.x, 0.25f), lsTurn ? 0f : Dead(ls.y, 0.25f), dt);
+                    reset = Button(XRNode.RightHand, true);         // A
+                    light = Button(XRNode.RightHand, false);        // B
+                    names = Button(XRNode.LeftHand, true);          // X
+                    far = Button(XRNode.LeftHand, false);           // Y
+                    // Pressing the right stick flies you to the name you are looking at.
+                    if (stick && !_stickPrev) GoToPointedName();
+                }
                 _stickPrev = stick;
             }
             else
