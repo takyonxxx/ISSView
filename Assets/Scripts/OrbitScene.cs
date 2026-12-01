@@ -590,6 +590,18 @@ namespace IssView
             Shader.SetGlobalFloat("_IssAlwaysDay", AlwaysDay ? 1f : 0f);
             Shader.SetGlobalFloat("_IssFinestZoom", _finest);
             Shader.SetGlobalFloat("_IssViewHeight", (float)_heightKm);
+            // The light on rock faces comes from where the Sun is, but never from lower than 35 degrees above your
+            // horizon: in the "always day" lighting the real Sun may be low or below it, and the faces would be flat.
+            Vector3 upW = (q * up.ToUnity()).normalized;
+            float sunEl = Vector3.Dot(sunW, upW);
+            Vector3 cliffLight = sunW;
+            if (sunEl < 0.5736f)
+            {
+                Vector3 flat = sunW - upW * sunEl;
+                flat = flat.sqrMagnitude > 1e-6f ? flat.normalized : Vector3.Cross(upW, Vector3.right).normalized;
+                cliffLight = flat * 0.8192f + upW * 0.5736f;
+            }
+            Shader.SetGlobalVector("_IssCliffLight", new Vector4(cliffLight.x, cliffLight.y, cliffLight.z, 0f));
             // The point below you in the Earth's own axes: the tiles blend into the next coarser level by their
             // distance from it.
             Vector3 upU = up.ToUnity();

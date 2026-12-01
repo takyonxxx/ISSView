@@ -61,6 +61,7 @@ Shader "IssView/Earth"
             float4 _TileCentre;
             float _IssViewHeight;       // your height above the 6371 km sphere (km)
             fixed4 _RockColor;
+            float4 _IssCliffLight;      // where the light on rock faces comes from (the Sun, never lower than 35 degrees)
             // City lights on the night side: a tile of NASA's "Earth at Night" picture (black until it is loaded).
             // A fine tile uses a part of a coarser lights tile: scale in xy, offset in zw.
             sampler2D _NightTex;
@@ -134,7 +135,7 @@ Shader "IssView/Earth"
                 // The slope comes from the mesh's smooth normals (per triangle it would show the triangles).
                 float3 wn = dot(i.wnrm, i.wnrm) > 1e-8 ? normalize(i.wnrm) : n;     // (a skirt's lower edge has no normal)
                 float cosSlope = abs(dot(wn, n));
-                float cliff = 1.0 - smoothstep(0.50, 0.77, cosSlope);       // from 40 degrees, fully from 60
+                float cliff = 1.0 - smoothstep(0.45, 0.80, cosSlope);       // from 37 degrees, fully from 63
                 // Height of this point above sea level: you are at the origin, _IssViewHeight up; the last term is
                 // the curve of the Earth. (Not from the Earth's centre: floats are too coarse 6371 km out.)
                 float3 upHere = -normalize(_IssEarthCentre.xyz);
@@ -145,12 +146,18 @@ Shader "IssView/Earth"
                 // for variation; not darker than a lit rock face would be.
                 float3 rock = lerp(tex2Dbias(_MainTex, float4(i.uv, 0.0, 4.0)).rgb * _Color.rgb, _RockColor.rgb, 0.75);
                 float lum = dot(rock, float3(0.30, 0.59, 0.11));
-                rock *= clamp(0.30 / max(lum, 0.02), 1.0, 3.0);
+                rock = max(0.0, lerp(float3(lum, lum, lum), rock, 1.45));      // an average is duller than the rock: more colour
+                rock *= clamp(0.22 / max(lum, 0.02), 1.0, 2.0);
                 // Layers of uneven thickness (about 30, 10 and 3 m), no ruled lines.
-                rock *= 0.66 + 0.34 * layer(h * 33.0) + 0.20 * layer(h * 95.0 + 3.1) + 0.12 * layer(h * 310.0 + 9.7);
-                // Light and shade on the faces, from the real direction of the Sun while it is above the horizon.
-                float sunUp = saturate(dot(n, _IssSunDir.xyz) * 4.0);
-                rock *= lerp(1.0, 0.72 + 0.42 * saturate(dot(wn, _IssSunDir.xyz)), sunUp);
+                rock *= 0.52 + 0.46 * layer(h * 33.0) + 0.26 * layer(h * 95.0 + 3.1) + 0.16 * layer(h * 310.0 + 9.7);
+                // Fine grooves running down the face (about 4 and 1.3 m apart; the picture's coordinates do not change
+                // down a wall, so anything drawn by them runs down it), stronger in some layers than in others.
+                float span = exp2(19.0 - _Zoom);
+                float grooves = layer(i.uv.x * 15.0 * span) + layer(i.uv.y * 15.0 * span + 3.7)
+                              + 0.6 * (layer(i.uv.x * 47.0 * span + 1.9) + layer(i.uv.y * 47.0 * span + 8.2));
+                rock *= 1.0 - 0.16 * (grooves / 3.2 - 0.5) * (0.5 + layer(h * 21.0 + 5.5));
+                // Light and shade on the faces (see _IssCliffLight).
+                rock *= 0.55 + 0.62 * saturate(dot(wn, _IssCliffLight.xyz));
                 c = lerp(c, rock, cliff);
                 float3 lights = tex2D(_NightTex, i.uv * _NightST.xy + _NightST.zw).rgb;
                 lights = lights * lights * 2.2;         // lifts the lights out of the picture's dark blue ground
