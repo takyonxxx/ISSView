@@ -94,6 +94,14 @@ namespace IssView.EditorTools
                 EditorUtility.SetDirty(features[i]);
                 on++;
             }
+            // Meta's recommendation for the Quest (the build warns otherwise): wait for the frame before reading the
+            // controllers, so that the input is as fresh as possible.
+            UnityEngine.XR.OpenXR.OpenXRSettings xrSettings = UnityEngine.XR.OpenXR.OpenXRSettings.GetSettingsForBuildTargetGroup(group);
+            if (xrSettings != null && xrSettings.latencyOptimization != UnityEngine.XR.OpenXR.OpenXRSettings.LatencyOptimization.PrioritizeInputPolling)
+            {
+                xrSettings.latencyOptimization = UnityEngine.XR.OpenXR.OpenXRSettings.LatencyOptimization.PrioritizeInputPolling;
+                EditorUtility.SetDirty(xrSettings);
+            }
             EditorUtility.SetDirty(settings);
             EditorUtility.SetDirty(manager);
             EditorUtility.SetDirty(per);

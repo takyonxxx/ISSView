@@ -24,6 +24,8 @@ namespace IssView
             // Where "go to" puts you, for a place with a view of its own: looking along the compass bearing viewBrg
             // (degrees; NaN = no view of its own), viewUp km above the ground, viewBack km short of the place.
             public float viewBrg, viewUp, viewBack;
+            // Other words the place is found by in the "go to" search (not shown on the label), or null.
+            public string alias;
         }
 
         class Label
@@ -56,6 +58,7 @@ namespace IssView
             p.viewBrg = float.NaN;
             p.viewUp = 0f;
             p.viewBack = 0f;
+            p.alias = null;
             p.name = name;
             p.lat = lat;
             p.lon = lon;
@@ -70,6 +73,14 @@ namespace IssView
             Add(2, name, lat, lon, true);
             Place p = _places[_places.Count - 1];
             p.hist = true;
+            _places[_places.Count - 1] = p;
+        }
+
+        /// <summary>Gives the place added last more words to be found by in the search (see Place.alias).</summary>
+        void Alias(string words)
+        {
+            Place p = _places[_places.Count - 1];
+            p.alias = words;
             _places[_places.Count - 1] = p;
         }
 
@@ -133,6 +144,15 @@ namespace IssView
             // looking east-north-east with the Mittens left and in the middle and Merrick Butte on the right.
             Add(2, "Monument Valley", 36.9866f, -110.0840f, true);
             View(78f, 0.5f, 4f);
+            // Horseshoe Bend: the loop of the Colorado River near Page, Arizona (in Glen Canyon, a few km upstream of
+            // where the Grand Canyon begins; widely known as "the Grand Canyon horseshoe", hence the search words).
+            // The label is on the rock inside the loop. "Go to" gives the view from the overlook on the east rim:
+            // looking west, the loop in front of you. Coordinates are approximate.
+            Add(2, "Horseshoe Bend", 36.8795f, -111.5150f, true);
+            Alias("grand canyon horseshoe glen canyon colorado river page arizona at nali");
+            View(270f, 0.35f, 1.0f);
+            Add(2, "Grand Canyon", 36.10f, -112.10f, true);
+            Alias("colorado river arizona buyuk kanyon");
             Add(1, "Istanbul", 41.01f, 28.98f); Add(1, "Ankara", 39.93f, 32.86f); Add(1, "London", 51.51f, -0.13f);
             Add(1, "Paris", 48.86f, 2.35f); Add(1, "Berlin", 52.52f, 13.40f); Add(1, "Madrid", 40.42f, -3.70f);
             Add(1, "Rome", 41.90f, 12.50f); Add(1, "Moscow", 55.75f, 37.62f); Add(1, "Cairo", 30.04f, 31.24f);
@@ -405,17 +425,31 @@ namespace IssView
         public void Find(string text, List<int> into, int max)
         {
             into.Clear();
-            string q = Fold(text ?? "").Trim();
-            if (q.Length == 0) return;
+            string[] words = Fold(text ?? "").Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0) return;
+            // First the places whose own name starts with the first word, then the rest. Every word typed must begin
+            // a word of the name or of the place's other search words ("grand canyon horseshoe" finds Horseshoe Bend).
             for (int pass = 0; pass < 2 && into.Count < max; pass++)
                 for (int i = 0; i < _places.Count && into.Count < max; i++)
                 {
-                    // Only where a word begins: "monu" finds Monument Valley, not Kastamonu.
                     string name = Fold(_places[i].name);
-                    int at = name.IndexOf(q, StringComparison.Ordinal);
-                    while (at > 0 && char.IsLetterOrDigit(name[at - 1])) at = name.IndexOf(q, at + 1, StringComparison.Ordinal);
-                    if (pass == 0 ? at == 0 : at > 0) into.Add(i);
+                    string all = _places[i].alias == null ? name : name + " " + Fold(_places[i].alias);
+                    bool match = true;
+                    for (int w = 0; w < words.Length && match; w++) match = WordStart(all, words[w]) >= 0;
+                    if (!match) continue;
+                    bool first = WordStart(name, words[0]) == 0;
+                    if (pass == 0 ? first : !first) into.Add(i);
                 }
+        }
+
+        /// <summary>
+        /// Where q begins a word of text, or -1. Only where a word begins: "monu" finds Monument Valley, not Kastamonu.
+        /// </summary>
+        static int WordStart(string text, string q)
+        {
+            int at = text.IndexOf(q, StringComparison.Ordinal);
+            while (at > 0 && char.IsLetterOrDigit(text[at - 1])) at = text.IndexOf(q, at + 1, StringComparison.Ordinal);
+            return at;
         }
 
         public string NameOf(int place) { return _places[place].name; }

@@ -82,6 +82,32 @@ namespace IssView.EditorTools
         }
 
         /// <summary>
+        /// A player cannot be built while the editor is still compiling scripts or importing assets (right after a
+        /// script was changed or the platform was switched): Unity answers "Error building Player because scripts
+        /// are compiling" and nothing is built. If that is the case this returns true and starts the build by itself
+        /// as soon as the editor is ready. The flag file makes the build start again after a script reload too (the
+        /// reload forgets the waiting callback; the class constructor finds the flag).
+        /// </summary>
+        static bool WaitForCompile(string flag, Action build, string name)
+        {
+            if (!EditorApplication.isCompiling && !EditorApplication.isUpdating) return false;
+            Directory.CreateDirectory("Logs");
+            File.WriteAllText(flag, "waiting for the scripts to compile");
+            WriteResult(name + " waiting for the scripts to finish compiling; the build starts right after");
+            EditorApplication.CallbackFunction wait = null;
+            wait = () =>
+            {
+                if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
+                EditorApplication.update -= wait;
+                if (!File.Exists(flag)) return;
+                File.Delete(flag);
+                build();
+            };
+            EditorApplication.update += wait;
+            return true;
+        }
+
+        /// <summary>
         /// Builds the APK for Meta Quest 2 / 3 (Android, ARM64, IL2CPP, OpenXR). Requires the Android Build Support
         /// module. If the active platform is not Android it is switched first and the build starts by itself once the
         /// scripts have reloaded (the OpenXR settings can only be made for the active platform).
@@ -112,6 +138,7 @@ namespace IssView.EditorTools
                     };
                     return;
                 }
+                if (WaitForCompile(BuildFlag, BuildQuest, "QUEST")) return;
                 string xr = QuestXrSetup.Configure();
                 EditorUserBuildSettings.selectedBuildTargetGroup = BuildTargetGroup.Android;
                 PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
@@ -169,6 +196,7 @@ namespace IssView.EditorTools
                     };
                     return;
                 }
+                if (WaitForCompile(WindowsFlag, BuildWindows, "WINDOWS")) return;
                 string xr = QuestXrSetup.DisableOnDesktop();
                 EditorUserBuildSettings.selectedBuildTargetGroup = BuildTargetGroup.Standalone;
                 PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
